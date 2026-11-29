@@ -1,3 +1,4 @@
+import hmac
 import re
 from datetime import date, datetime
 import numpy as np
@@ -77,7 +78,7 @@ AID_LOG_COLUMNS = [
 ]
 
 
-# 1. قراءة المفاتيح السرية والاتصال بـ Supabase سحابياً بشكل آمن
+# 1. قراءة المفاتيح السرية بشكل آمن من Streamlit Secrets
 def get_secret_value(key_name: str):
     try:
         return st.secrets.get(key_name, None)
@@ -87,6 +88,14 @@ def get_secret_value(key_name: str):
 
 SUPABASE_URL = get_secret_value("SUPABASE_URL")
 SUPABASE_KEY = get_secret_value("SUPABASE_KEY") or get_secret_value("SUPABASE_PUBLISHABLE_KEY")
+
+ADMIN_EMAIL = str(get_secret_value("ADMIN_EMAIL") or "").strip().lower()
+ADMIN_PASSWORD = str(get_secret_value("ADMIN_PASSWORD") or "")
+ADMIN_NAME = str(get_secret_value("ADMIN_NAME") or "المدير العام").strip()
+
+ENTRY_EMAIL = str(get_secret_value("ENTRY_EMAIL") or "").strip().lower()
+ENTRY_PASSWORD = str(get_secret_value("ENTRY_PASSWORD") or "")
+ENTRY_NAME = str(get_secret_value("ENTRY_NAME") or "باحث ميداني").strip()
 
 supabase: Client | None = None
 supabase_connected = False
@@ -238,19 +247,24 @@ if "db" not in st.session_state:
 if "aid_logs" not in st.session_state:
     st.session_state.aid_logs = pd.DataFrame(columns=AID_LOG_COLUMNS)
 
-# إدارة الحسابات الافتراضية
+# إدارة الحسابات الآمنة عبر Secrets (دون أي حسابات افتراضية مكشوفة)
 if "user_credentials" not in st.session_state:
-    st.session_state.user_credentials = {
-        "admin@relief.ps": {
-            "password": "admin2025",
-            "role": "General Manager",
-            "name": "المدير العام الرئيسي",
-        },
-        "entry@relief.ps": {
-            "password": "entry2025",
-            "role": "Data Entry",
-            "name": "باحث ميداني افتراضي",
-        },
+    st.session_state.user_credentials = {}
+
+if ADMIN_EMAIL and ADMIN_PASSWORD:
+    st.session_state.user_credentials[ADMIN_EMAIL] = {
+        "password": ADMIN_PASSWORD,
+        "role": "General Manager",
+        "name": ADMIN_NAME,
+        "from_secrets": True,
+    }
+
+if ENTRY_EMAIL and ENTRY_PASSWORD:
+    st.session_state.user_credentials[ENTRY_EMAIL] = {
+        "password": ENTRY_PASSWORD,
+        "role": "Data Entry",
+        "name": ENTRY_NAME,
+        "from_secrets": True,
     }
 
 if "logged_in" not in st.session_state:
@@ -284,7 +298,6 @@ def save_households_records(records: list[dict]) -> tuple[bool, str, str]:
 
     clean_records = [{col: rec.get(col) for col in HOUSEHOLD_COLUMNS} for rec in records]
 
-    # تحديث الذاكرة المحلية دائماً كنسخة متزامنة
     st.session_state.db = (
         pd.concat([st.session_state.db, pd.DataFrame(clean_records)], ignore_index=True)
         .drop_duplicates(subset=["id_number"], keep="last")
@@ -338,12 +351,18 @@ def fetch_aid_deliveries_df() -> pd.DataFrame:
                     df[col] = None
             return df
         except Exception:
-            # في حال عدم إنشاء جدول aid_deliveries في Supabase بعد، يعمل بسلاسة على الذاكرة المحلية
             return st.session_state.aid_logs.copy()
     return st.session_state.aid_logs.copy()
 
 
-def log_aid_delivery(household: dict, aid_type: str, quantity: int, delivery_dt: date, notes: str, delivered_by: str) -> tuple[bool, str]:
+def log_aid_delivery(
+    household: dict,
+    aid_type: str,
+    quantity: int,
+    delivery_dt: date,
+    notes: str,
+    delivered_by: str,
+) -> tuple[bool, str]:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     delivery_record = {
         "delivery_id": f"AID-{datetime.now().strftime('%Y%m%d%H%M%S')}-{household['id_number'][-4:]}",
@@ -357,7 +376,6 @@ def log_aid_delivery(household: dict, aid_type: str, quantity: int, delivery_dt:
         "created_at": now_str,
     }
 
-    # تحديث حالة الأسرة لتصبح الأيام منذ آخر مساعدة = 0 وإعادة احتساب الهشاشة
     updated_household = build_clean_household_record(
         {
             **household,
@@ -367,70 +385,73 @@ def log_aid_delivery(household: dict, aid_type: str, quantity: int, delivery_dt:
     )
     _, _, hh_msg = save_households_records([updated_household])
 
-    # حفظ سجل التسليم في الذاكرة المحلية
     st.session_state.aid_logs = pd.concat(
         [st.session_state.aid_logs, pd.DataFrame([delivery_record])],
         ignore_index=True,
     )
 
-    # محاولة الحفظ في جدول aid_deliveries السحابي إن وجد
     if supabase_connected and supabase is not None:
         try:
             supabase.table("aid_deliveries").insert(delivery_record).execute()
             return True, f"✅ تم تسجيل تسليم المساعدة سحابياً وتحديث حالة الأسرة ({updated_household['category']})."
         except Exception:
-            return True, f"✅ تم تحديث حالة الأسرة، وحُفظ سجل التسليم محلياً (ملاحظة: تأكد من وجود جدول aid_deliveries في Supabase لحفظ السجلات التاريخية سحابياً). {hh_msg}"
+            return (
+                True,
+                f"✅ تم تحديث حالة الأسرة، وحُفظ سجل التسليم محلياً (تأكد من إنشاء جدول aid_deliveries في Supabase لحفظ السجلات التاريخية سحابياً). {hh_msg}",
+            )
 
     return True, f"✅ تم تسجيل تسليم المساعدة محلياً وتحديث تصنيف الأسرة إلى: {updated_household['category']}."
 
 
-# ==================== واجهة تسجيل الدخول ====================
+# ==================== واجهة تسجيل الدخول الآمنة ====================
 if not st.session_state.logged_in:
     st.markdown(
         "<h2 style='text-align: center;'>🔑 تسجيل الدخول | نظام الذكاء الإغاثي الموحد (سحابي)</h2>",
         unsafe_allow_html=True,
     )
     st.markdown(
-        "<p style='text-align: center; color: gray;'>GLOBAL GAZA SOLIDARITY — بوابة الوصول الموحدة للإدارة والباحثين الميدانيين</p>",
+        "<p style='text-align: center; color: gray;'>GLOBAL GAZA SOLIDARITY — بوابة الوصول المحمية للإدارة والباحثين الميدانيين</p>",
         unsafe_allow_html=True,
     )
 
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
-        with st.form("login_form"):
-            email_input = st.text_input(
-                "البريد الإلكتروني المخصص لك",
-                placeholder="example@relief.ps",
-            ).strip().lower()
-            password_input = st.text_input(
-                "كلمة المرور",
-                type="password",
-                placeholder="••••••••",
-            )
-            login_submit = st.form_submit_button("دخول آمن للنظام")
+        if not st.session_state.user_credentials:
+            st.warning(
+                """⚠️ **النظام مقفل حالياً لأغراض الأمان.**
+يرجى إضافة بريدك الشخصي وكلمة المرور في **Streamlit Secrets** لتفعيل تسجيل الدخول:
 
-            if login_submit:
-                if email_input in st.session_state.user_credentials:
-                    stored_data = st.session_state.user_credentials[email_input]
-                    if stored_data["password"] == password_input:
-                        st.session_state.logged_in = True
-                        st.session_state.user_role = stored_data["role"]
-                        st.session_state.user_email = email_input
-                        st.session_state.user_display_name = stored_data.get("name", email_input)
-                        st.success(f"أهلاً بك {st.session_state.user_display_name}!")
-                        st.rerun()
+`ADMIN_EMAIL = "your_email@example.com"`
+
+`ADMIN_PASSWORD = "كلمة_مرور_قوية"`"""
+            )
+        else:
+            with st.form("login_form"):
+                email_input = st.text_input(
+                    "البريد الإلكتروني",
+                    placeholder="name@domain.com",
+                ).strip().lower()
+                password_input = st.text_input(
+                    "كلمة المرور",
+                    type="password",
+                    placeholder="••••••••",
+                )
+                login_submit = st.form_submit_button("دخول آمن للنظام")
+
+                if login_submit:
+                    if email_input in st.session_state.user_credentials:
+                        stored_data = st.session_state.user_credentials[email_input]
+                        if hmac.compare_digest(str(stored_data["password"]), str(password_input)):
+                            st.session_state.logged_in = True
+                            st.session_state.user_role = stored_data["role"]
+                            st.session_state.user_email = email_input
+                            st.session_state.user_display_name = stored_data.get("name", email_input)
+                            st.success(f"أهلاً بك {st.session_state.user_display_name}!")
+                            st.rerun()
+                        else:
+                            st.error("❌ بيانات الدخول غير صحيحة!")
                     else:
-                        st.error("❌ كلمة المرور المدخلة غير صحيحة!")
-                else:
-                    st.error("❌ الحساب غير مسجل حالياً. يرجى مراجعة المدير العام.")
-
-        with st.expander("ℹ️ بيانات الدخول الافتراضية للتجربة"):
-            st.markdown(
-                """
-                - **المدير العام:** `admin@relief.ps` | كلمة المرور: `admin2025`
-                - **الباحث الميداني (مدخل البيانات):** `entry@relief.ps` | كلمة المرور: `entry2025`
-                """
-            )
+                        st.error("❌ بيانات الدخول غير صحيحة!")
 
 # ==================== واجهة النظام بعد تسجيل الدخول ====================
 else:
@@ -478,7 +499,9 @@ else:
             ]
         )
     else:
-        st.warning("⚠️ صلاحياتك كباحث ميداني تتيح لك الإدخال الفردي والجماعي والتحقق/تسجيل تسليم المساعدات لمكافحة التكرار مع حماية خصوصية السجل العام.")
+        st.warning(
+            "⚠️ صلاحياتك كباحث ميداني تتيح لك الإدخال الفردي والجماعي والتحقق/تسجيل تسليم المساعدات لمكافحة التكرار مع حماية خصوصية السجل العام."
+        )
         tab2, tab3, tab4 = st.tabs(
             [
                 "📥 بوابة معالجة الملفات (Bulk)",
@@ -636,7 +659,6 @@ else:
                             accepted.append(clean_rec)
 
                         if accepted:
-                            # إزالة التكرار داخل نفس الملف المرفوع مع الإبقاء على آخر صف
                             dedup_df = pd.DataFrame(accepted).drop_duplicates(subset=["id_number"], keep="last")
                             dedup_records = dedup_df.to_dict(orient="records")
                             ok, _, msg = save_households_records(dedup_records)
@@ -779,7 +801,6 @@ else:
             st.info("لا توجد عمليات تسليم مساعدات موثقة حتى الآن.")
         else:
             if st.session_state.user_role != "General Manager":
-                # إظهار السجلات التي نفذها الباحث الحالي فقط حفاظاً على الخصوصية
                 aid_logs_view = aid_logs_df[aid_logs_df["delivered_by"] == current_user_tag]
             else:
                 aid_logs_view = aid_logs_df
@@ -801,7 +822,7 @@ else:
                     new_name = st.text_input("اسم الموظف / الباحث الميداني")
                     new_email = st.text_input(
                         "البريد الإلكتروني المخصص للدخول",
-                        placeholder="user@relief.ps",
+                        placeholder="user@domain.com",
                     ).strip().lower()
                     new_pass = st.text_input("تعيين كلمة المرور", type="password")
                     new_role = st.selectbox(
@@ -821,20 +842,20 @@ else:
                                 "password": new_pass,
                                 "role": new_role,
                                 "name": new_name.strip(),
+                                "from_secrets": False,
                             }
                             st.success(f"✅ تم بنجاح تسجيل الحساب الجديد لـ {new_name.strip()}!")
                             st.rerun()
 
             with col_list:
                 st.markdown("### 📋 قائمة الحسابات النشطة بالنظام")
-                show_passwords = st.checkbox("إظهار كلمات المرور", value=False)
                 users_data = []
                 for email, info in st.session_state.user_credentials.items():
                     users_data.append(
                         {
                             "اسم المستخدم": info["name"],
                             "البريد الإلكتروني": email,
-                            "كلمة المرور": info["password"] if show_passwords else "••••••••",
+                            "حالة كلمة المرور": "محمية عبر Secrets 🔒" if info.get("from_secrets") else "مُدارة بالجلسة 🔒",
                             "الدور والصلاحية": "مدير عام 👑" if info["role"] == "General Manager" else "باحث ميداني ✍️",
                         }
                     )
