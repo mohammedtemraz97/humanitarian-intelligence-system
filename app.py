@@ -1,9 +1,14 @@
+import base64
+import hashlib
 import hmac
+import os
 import re
+import time
 from datetime import date, datetime
 import numpy as np
 import pandas as pd
 import streamlit as st
+from cryptography.fernet import Fernet
 from supabase import create_client, Client
 
 # إعداد الصفحة الأساسي
@@ -13,7 +18,7 @@ st.set_page_config(
     page_icon="🇵🇸",
 )
 
-# دعم التنسيق العربي الكامل (RTL) وتحسين مظهر الواجهة
+# دعم التنسيق العربي الكامل (RTL) وتحسين مظهر التبويبات والواجهة
 st.markdown(
     """
     <style>
@@ -23,6 +28,7 @@ st.markdown(
         }
         .stTabs [data-baseweb="tab-list"] {
             gap: 8px;
+            flex-wrap: wrap;
         }
         .stTabs [data-baseweb="tab"] {
             padding: 8px 16px;
@@ -48,37 +54,16 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# الأعمدة المعتمدة لجدولي الأسر وتسليم المساعدات
-HOUSEHOLD_COLUMNS = [
-    "id_number",
-    "name",
-    "phone",
-    "standardized_phone",
-    "vulnerable_breadwinner",
-    "critical_health_cases",
-    "has_fragile_age_groups",
-    "shelter_type",
-    "days_since_last_aid",
-    "vulnerability_score",
-    "category",
-    "triggers",
-    "entered_by",
-]
+ROLE_LABELS = {
+    "General Manager": "مدير عام 👑",
+    "General Supervisor": "مشرف عام 🛡️",
+    "Data Entry": "باحث ميداني / مدخل بيانات ✍️",
+}
 
-AID_LOG_COLUMNS = [
-    "delivery_id",
-    "id_number",
-    "household_name",
-    "aid_type",
-    "quantity",
-    "delivery_date",
-    "notes",
-    "delivered_by",
-    "created_at",
-]
+PBKDF2_ITERATIONS = 260_000
 
 
-# 1. قراءة المفاتيح السرية بشكل آمن من Streamlit Secrets
+# 1. قراءة المفاتيح السرية والتحقق الصارم من وجودها
 def get_secret_value(key_name: str):
     try:
         return st.secrets.get(key_name, None)
@@ -87,7 +72,8 @@ def get_secret_value(key_name: str):
 
 
 SUPABASE_URL = get_secret_value("SUPABASE_URL")
-SUPABASE_KEY = get_secret_value("SUPABASE_KEY") or get_secret_value("SUPABASE_PUBLISHABLE_KEY")
+SUPABASE_SERVICE_KEY = get_secret_value("SUPABASE_SERVICE_KEY") or get_secret_value("SUPABASE_KEY")
+RAW_ENC_KEY = str(get_secret_value("PII_ENCRYPTION_KEY") or "").strip()
 
 ADMIN_EMAIL = str(get_secret_value("ADMIN_EMAIL") or "").strip().lower()
 ADMIN_PASSWORD = str(get_secret_value("ADMIN_PASSWORD") or "")
@@ -97,18 +83,25 @@ ENTRY_EMAIL = str(get_secret_value("ENTRY_EMAIL") or "").strip().lower()
 ENTRY_PASSWORD = str(get_secret_value("ENTRY_PASSWORD") or "")
 ENTRY_NAME = str(get_secret_value("ENTRY_NAME") or "باحث ميداني").strip()
 
-supabase: Client | None = None
-supabase_connected = False
+if not (SUPABASE_URL and SUPABASE_SERVICE_KEY and RAW_ENC_KEY):
+    st.error(
+        "⛔ **خطأ في تهيئة الأمان:** مفاتيح السحابة (`SUPABASE_URL`, `SUPABASE_SERVICE_KEY`) أو مفتاح التشفير (`PII_ENCRYPTION_KEY`) غير مكتملة في Streamlit Secrets."
+    )
+    st.stop()
 
-if SUPABASE_URL and SUPABASE_KEY:
-    try:
-        supabase = create_client(str(SUPABASE_URL).strip(), str(SUPABASE_KEY).strip())
-        supabase_connected = True
-    except Exception as e:
-        st.sidebar.error(f"❌ خطأ في الاتصال بقاعدة البيانات السحابية: {e}")
+# اشتقاق مفتاح التشفير (Fernet) ومفتاح البصمة (HMAC-SHA256)
+_derived_key = hashlib.sha256(RAW_ENC_KEY.encode("utf-8")).digest()
+FERNET_CIPHER = Fernet(base64.urlsafe_b64encode(_derived_key))
+HMAC_SECRET = hashlib.sha512(RAW_ENC_KEY.encode("utf-8")).digest()
+
+try:
+    supabase: Client = create_client(str(SUPABASE_URL).strip(), str(SUPABASE_SERVICE_KEY).strip())
+except Exception as e:
+    st.error(f"❌ فشل الاتصال بقاعدة البيانات السحابية: {e}")
+    st.stop()
 
 
-# دوال مساعدة لتنظيف القيم القادمة من ملفات Excel/CSV
+# 2. دوال التشفير وتقنيع البيانات (PII Encryption & Masking)
 def clean_numeric_string(value) -> str:
     if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
         return ""
@@ -118,6 +111,93 @@ def clean_numeric_string(value) -> str:
     return text
 
 
+def hash_id_for_lookup(id_number: str) -> str:
+    cleaned = re.sub(r"\D", "", clean_numeric_string(id_number))
+    return hmac.new(HMAC_SECRET, cleaned.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def encrypt_pii(plain_text: str) -> str:
+    text = clean_numeric_string(plain_text)
+    if not text:
+        return ""
+    return FERNET_CIPHER.encrypt(text.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_pii(cipher_text: str) -> str:
+    if not cipher_text:
+        return ""
+    try:
+        return FERNET_CIPHER.decrypt(cipher_text.encode("utf-8")).decode("utf-8")
+    except Exception:
+        return "⚠️ تعذر فك التشفير"
+
+
+def mask_full_name(value) -> str:
+    text = clean_numeric_string(value)
+    if not text:
+        return "—"
+    parts = text.split()
+    if len(parts) == 1:
+        return parts[0][0] + "***"
+    return parts[0] + " " + " ".join((p[0] + "***") for p in parts[1:] if p)
+
+
+def mask_phone_number(value) -> str:
+    text = clean_numeric_string(value)
+    if not text:
+        return "—"
+    if text.startswith("مراجعة"):
+        return "رقم قيد المراجعة 🔒"
+    if len(text) <= 4:
+        return "****"
+    return text[:3] + ("*" * (len(text) - 5)) + text[-2:]
+
+
+def log_security_audit(action: str, target_info: str = "") -> None:
+    try:
+        supabase.table("audit_logs").insert(
+            {
+                "actor_email": st.session_state.get("user_email", "unknown"),
+                "actor_role": st.session_state.get("user_role", "unknown"),
+                "action": action,
+                "target_info": target_info,
+            }
+        ).execute()
+    except Exception:
+        pass
+
+
+# 3. دوال تشفير والتحقق من كلمات المرور (PBKDF2-HMAC-SHA256)
+def hash_password(plain_password: str) -> str:
+    salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        plain_password.encode("utf-8"),
+        bytes.fromhex(salt),
+        PBKDF2_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(stored_password: str, provided_password: str) -> bool:
+    if not stored_password or provided_password is None:
+        return False
+    if stored_password.startswith("pbkdf2_sha256$"):
+        try:
+            _, iter_str, salt, hex_hash = stored_password.split("$", 3)
+            dk = hashlib.pbkdf2_hmac(
+                "sha256",
+                provided_password.encode("utf-8"),
+                bytes.fromhex(salt),
+                int(iter_str),
+            )
+            return hmac.compare_digest(dk.hex(), hex_hash)
+        except Exception:
+            return False
+    return False
+
+
+# 4. دوال التحقق والتنظيف وحساب الهشاشة
 def parse_bool(value) -> bool:
     if value is None or pd.isna(value):
         return False
@@ -141,7 +221,6 @@ def safe_int(value, default: int = 0) -> int:
         return default
 
 
-# 2. دالة التحقق من الهوية الفلسطينية (خوارزمية Luhn)
 def validate_palestinian_id(identity_number: str) -> bool:
     cleaned_id = re.sub(r"\D", "", clean_numeric_string(identity_number))
     if len(cleaned_id) != 9 or cleaned_id == "000000000":
@@ -157,7 +236,6 @@ def validate_palestinian_id(identity_number: str) -> bool:
     return total_sum % 10 == 0
 
 
-# 3. تنظيف وتوحيد أرقام الهواتف
 def standardize_phone(phone_str) -> str:
     raw_text = clean_numeric_string(phone_str)
     if not raw_text:
@@ -174,7 +252,6 @@ def standardize_phone(phone_str) -> str:
     return f"مراجعة ({raw_text})"
 
 
-# 4. حساب درجة الهشاشة والتصنيف الإغاثي
 def calculate_vulnerability_score(row: dict) -> tuple:
     score = 0
     reasons = []
@@ -197,7 +274,7 @@ def calculate_vulnerability_score(row: dict) -> tuple:
     days_val = safe_int(row.get("days_since_last_aid", 0), default=0)
     if days_val > 30:
         score += 10
-        reasons.append("لم يتلقَّ مساعدات منذ > 30 يوماً [+10]")
+        reasons.append("لم يتلقَّ مساعدات منذ > 30 يوماً [+10]")
 
     if score >= 75:
         category = "A (حرج جداً)"
@@ -211,212 +288,490 @@ def calculate_vulnerability_score(row: dict) -> tuple:
     return int(score), category, ", ".join(reasons)
 
 
-# تجهيز سجل نظيف متوافق مع JSON و Supabase
-def build_clean_household_record(raw: dict, entered_by: str) -> dict:
+def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
     id_cleaned = re.sub(r"\D", "", clean_numeric_string(raw.get("id_number", "")))
-    phone_raw = clean_numeric_string(raw.get("phone", ""))
+    name_clean = clean_numeric_string(raw.get("name", ""))
+    phone_std = standardize_phone(raw.get("phone", ""))
     shelter_clean = clean_numeric_string(raw.get("shelter_type", "")) or "غير محدد"
+
     v_bw = parse_bool(raw.get("vulnerable_breadwinner", False))
     c_health = parse_bool(raw.get("critical_health_cases", False))
     f_age = parse_bool(raw.get("has_fragile_age_groups", False))
     days_aid = safe_int(raw.get("days_since_last_aid", 0), default=0)
 
-    record = {
-        "id_number": id_cleaned,
-        "name": clean_numeric_string(raw.get("name", "")),
-        "phone": phone_raw,
-        "standardized_phone": standardize_phone(phone_raw),
+    last_aid_dt = (
+        (pd.Timestamp.today() - pd.Timedelta(days=days_aid)).date().isoformat()
+        if days_aid < 3650
+        else None
+    )
+
+    score, cat, trig = calculate_vulnerability_score(
+        {
+            "vulnerable_breadwinner": v_bw,
+            "critical_health_cases": c_health,
+            "has_fragile_age_groups": f_age,
+            "shelter_type": shelter_clean,
+            "days_since_last_aid": days_aid,
+        }
+    )
+
+    return {
+        "id_hash": hash_id_for_lookup(id_cleaned),
+        "id_last4": id_cleaned[-4:],
+        "encrypted_id": encrypt_pii(id_cleaned),
+        "encrypted_name": encrypt_pii(name_clean),
+        "masked_name": mask_full_name(name_clean),
+        "encrypted_phone": encrypt_pii(phone_std),
+        "masked_phone": mask_phone_number(phone_std),
         "vulnerable_breadwinner": v_bw,
         "critical_health_cases": c_health,
         "has_fragile_age_groups": f_age,
         "shelter_type": shelter_clean,
-        "days_since_last_aid": days_aid,
+        "last_aid_date": last_aid_dt,
+        "vulnerability_score": int(score),
+        "category": cat,
+        "triggers": trig,
         "entered_by": entered_by,
-    }
-    score, cat, trig = calculate_vulnerability_score(record)
-    record["vulnerability_score"] = int(score)
-    record["category"] = cat
-    record["triggers"] = trig
-    return record
-
-
-# تهيئة المخزن المحلي المؤقت في الذاكرة
-if "db" not in st.session_state:
-    st.session_state.db = pd.DataFrame(columns=HOUSEHOLD_COLUMNS)
-
-if "aid_logs" not in st.session_state:
-    st.session_state.aid_logs = pd.DataFrame(columns=AID_LOG_COLUMNS)
-
-# إدارة الحسابات الآمنة عبر Secrets (دون أي حسابات افتراضية مكشوفة)
-if "user_credentials" not in st.session_state:
-    st.session_state.user_credentials = {}
-
-if ADMIN_EMAIL and ADMIN_PASSWORD:
-    st.session_state.user_credentials[ADMIN_EMAIL] = {
-        "password": ADMIN_PASSWORD,
-        "role": "General Manager",
-        "name": ADMIN_NAME,
-        "from_secrets": True,
+        "updated_at": datetime.utcnow().isoformat(),
     }
 
-if ENTRY_EMAIL and ENTRY_PASSWORD:
-    st.session_state.user_credentials[ENTRY_EMAIL] = {
-        "password": ENTRY_PASSWORD,
-        "role": "Data Entry",
-        "name": ENTRY_NAME,
-        "from_secrets": True,
-    }
 
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-    st.session_state.user_role = None
-    st.session_state.user_email = None
-    st.session_state.user_display_name = None
-
-
-# طبقة إدارة البيانات المزدوجة (Supabase + التخزين المؤقت المحلي)
-def fetch_households_df() -> pd.DataFrame:
-    if supabase_connected and supabase is not None:
-        try:
-            res = supabase.table("households").select("*").execute()
-            df = pd.DataFrame(res.data)
-            if df.empty:
-                return pd.DataFrame(columns=HOUSEHOLD_COLUMNS)
-            for col in HOUSEHOLD_COLUMNS:
-                if col not in df.columns:
-                    df[col] = None
-            return df
-        except Exception as err:
-            st.warning(f"⚠️ تعذر جلب البيانات من Supabase، تم التحويل للبيانات المحلية مؤقتاً: {err}")
-    return st.session_state.db.copy()
+# 5. إدارة المستخدمين عبر Supabase (app_users) + Secrets
+def fetch_cloud_users() -> tuple[dict, str | None]:
+    cloud_users = {}
+    try:
+        res = supabase.table("app_users").select("email, name, password, role").execute()
+        for u in res.data or []:
+            email_val = str(u.get("email", "")).strip().lower()
+            if not email_val:
+                continue
+            cloud_users[email_val] = {
+                "password_hash": str(u.get("password", "")),
+                "role": str(u.get("role", "Data Entry")),
+                "name": str(u.get("name", email_val)),
+                "from_secrets": False,
+                "from_cloud": True,
+            }
+        return cloud_users, None
+    except Exception as err:
+        return cloud_users, str(err)
 
 
-def save_households_records(records: list[dict]) -> tuple[bool, str, str]:
-    """يحفظ أو يحدث سجلات الأسر. يعيد (نجاح، وضع الحفظ، رسالة)."""
+def get_directory_users() -> tuple[dict, str | None]:
+    users, cloud_err = fetch_cloud_users()
+    if ADMIN_EMAIL and ADMIN_PASSWORD:
+        users[ADMIN_EMAIL] = {
+            "role": "General Manager",
+            "name": ADMIN_NAME,
+            "from_secrets": True,
+            "from_cloud": False,
+        }
+    if ENTRY_EMAIL and ENTRY_PASSWORD and ENTRY_EMAIL != ADMIN_EMAIL:
+        users[ENTRY_EMAIL] = {
+            "role": "Data Entry",
+            "name": ENTRY_NAME,
+            "from_secrets": True,
+            "from_cloud": False,
+        }
+    return users, cloud_err
+
+
+def authenticate_user(email: str, plain_password: str) -> tuple[bool, dict | None]:
+    email_clean = email.strip().lower()
+    if not email_clean or not plain_password:
+        return False, None
+
+    if ADMIN_EMAIL and ADMIN_PASSWORD and email_clean == ADMIN_EMAIL:
+        if hmac.compare_digest(ADMIN_PASSWORD, plain_password):
+            return True, {"role": "General Manager", "name": ADMIN_NAME, "email": email_clean}
+        return False, None
+
+    if ENTRY_EMAIL and ENTRY_PASSWORD and email_clean == ENTRY_EMAIL:
+        if hmac.compare_digest(ENTRY_PASSWORD, plain_password):
+            return True, {"role": "Data Entry", "name": ENTRY_NAME, "email": email_clean}
+        return False, None
+
+    cloud_users, _ = fetch_cloud_users()
+    user_rec = cloud_users.get(email_clean)
+    if not user_rec:
+        return False, None
+
+    if verify_password(user_rec.get("password_hash", ""), plain_password):
+        return True, {
+            "role": user_rec["role"],
+            "name": user_rec["name"],
+            "email": email_clean,
+        }
+
+    return False, None
+
+
+def save_new_user(email: str, name: str, plain_password: str, role: str, created_by: str) -> tuple[bool, str]:
+    if st.session_state.get("user_role") not in {"General Manager", "General Supervisor"}:
+        return False, "⛔ غير مصرح لك بإدارة الحسابات."
+    if st.session_state.get("user_role") == "General Supervisor" and role != "Data Entry":
+        return False, "⛔ المشرف العام مخوّل بإضافة باحثين ميدانيين فقط."
+
+    email_clean = email.strip().lower()
+    hashed_pw = hash_password(plain_password)
+    try:
+        payload = {
+            "email": email_clean,
+            "name": name.strip(),
+            "password": hashed_pw,
+            "role": role,
+            "created_by": created_by,
+        }
+        supabase.table("app_users").upsert(payload, on_conflict="email").execute()
+        log_security_audit("CREATE_USER", f"إنشاء حساب {email_clean} بصلاحية {role}")
+        return True, f"✅ تم حفظ حساب ({name.strip()}) بكلمة مرور مشفرة في قاعدة البيانات السحابية بشكل دائم!"
+    except Exception as err:
+        return False, f"❌ فشل الحفظ في جدول `app_users`: {err}"
+
+
+def delete_user_account(email: str) -> tuple[bool, str]:
+    if st.session_state.get("user_role") not in {"General Manager", "General Supervisor"}:
+        return False, "⛔ غير مصرح لك بحذف الحسابات."
+
+    email_clean = email.strip().lower()
+    if email_clean in {ADMIN_EMAIL, ENTRY_EMAIL}:
+        return False, "❌ لا يمكن حذف حساب محمي عبر إعدادات Secrets."
+    try:
+        supabase.table("app_users").delete().eq("email", email_clean).execute()
+        log_security_audit("DELETE_USER", f"حذف الحساب {email_clean}")
+        return True, f"🗑️ تم حذف الحساب `{email_clean}` نهائياً من قاعدة البيانات السحابية."
+    except Exception as err:
+        return False, f"❌ تعذر حذف الحساب: {err}"
+
+
+def get_manager_identities(all_users: dict) -> set[str]:
+    gm_emails = {em.lower() for em, info in all_users.items() if info.get("role") == "General Manager"}
+    if ADMIN_EMAIL:
+        gm_emails.add(ADMIN_EMAIL.lower())
+    return gm_emails
+
+
+def mask_manager_references(df: pd.DataFrame, col_name: str, gm_emails: set[str]) -> pd.DataFrame:
+    if df.empty or col_name not in df.columns or not gm_emails:
+        return df
+    masked_df = df.copy()
+
+    def _mask_val(val):
+        text = str(val or "")
+        lowered = text.lower()
+        for gm_em in gm_emails:
+            if gm_em and gm_em in lowered:
+                return "إدارة النظام 🔒"
+        return val
+
+    masked_df[col_name] = masked_df[col_name].apply(_mask_val)
+    return masked_df
+
+
+# 6. طبقة التعامل السحابي الصارم والمشفر مع البيانات (مع عزل RPC للباحث الميداني)
+def get_existing_id_hashes(candidate_hashes: list[str]) -> set[str]:
+    """يفحص وجود البصمات. عند جلسة الباحث الميداني يستخدم دالة RPC المعزولة دون قراءة الجدول."""
+    if not candidate_hashes:
+        return set()
+    unique_hashes = list(set(candidate_hashes))
+    existing = set()
+    is_researcher_session = st.session_state.get("user_role") == "Data Entry"
+
+    for start in range(0, len(unique_hashes), 200):
+        chunk = unique_hashes[start : start + 200]
+        if is_researcher_session:
+            # استدعاء دالة RPC المعزولة التي ترجع البصمات المطابقة فقط دون السماح بـ SELECT على الجدول
+            res = supabase.rpc("researcher_check_existing_hashes", {"candidate_hashes": chunk}).execute()
+            for h in res.data or []:
+                existing.add(h)
+        else:
+            res = supabase.table("households").select("id_hash").in_("id_hash", chunk).execute()
+            for row in res.data or []:
+                existing.add(row["id_hash"])
+    return existing
+
+
+def save_households_records_strict(records: list[dict], allow_update: bool = True) -> tuple[bool, str]:
+    """يحفظ السجلات. عند جلسة الباحث الميداني يفرض الحفظ عبر RPC بصلاحية researcher_role (INSERT فقط)."""
     if not records:
-        return False, "none", "لا توجد سجلات صالحة للحفظ."
+        return False, "لا توجد سجلات صالحة للحفظ."
 
-    clean_records = [{col: rec.get(col) for col in HOUSEHOLD_COLUMNS} for rec in records]
+    is_researcher_session = st.session_state.get("user_role") == "Data Entry"
 
-    st.session_state.db = (
-        pd.concat([st.session_state.db, pd.DataFrame(clean_records)], ignore_index=True)
-        .drop_duplicates(subset=["id_number"], keep="last")
-        .reset_index(drop=True)
+    try:
+        if is_researcher_session or not allow_update:
+            existing_hashes = get_existing_id_hashes([r["id_hash"] for r in records])
+            records = [r for r in records if r["id_hash"] not in existing_hashes]
+            if not records:
+                return False, "⛔ جميع الهويات المدخلة مسجلة مسبقاً. لا تملك صلاحية تعديل السجلات القائمة."
+
+            if is_researcher_session:
+                # الإدراج يتم حصراً عبر دالة RPC التي تحوّل الجلسة إلى دور researcher_role داخل PostgreSQL
+                res = supabase.rpc("researcher_insert_households", {"records": records}).execute()
+                inserted_count = res.data if isinstance(res.data, int) else len(records)
+                return True, f"✅ تم تشفير وحفظ {inserted_count} سجل جديد بنجاح عبر بوابة الإدخال المقيدة."
+            else:
+                supabase.table("households").insert(records).execute()
+        else:
+            supabase.table("households").upsert(records, on_conflict="id_hash").execute()
+
+        return True, f"✅ تم تشفير وحفظ {len(records)} سجل بنجاح وأمان في قاعدة البيانات السحابية."
+    except Exception as err:
+        return (
+            False,
+            f"❌ فشل الحفظ السحابي! لم يتم حفظ البيانات؛ يرجى عدم إغلاق الصفحة والمحاولة مجدداً. التفاصيل: {err}",
+        )
+
+
+def fetch_households_secure(reveal_pii: bool = False) -> pd.DataFrame:
+    user_role = st.session_state.get("user_role")
+    if user_role not in {"General Manager", "General Supervisor"}:
+        return pd.DataFrame()
+
+    is_manager = user_role == "General Manager"
+    can_decrypt = is_manager and reveal_pii
+
+    if can_decrypt:
+        select_cols = "*"
+        log_security_audit("DECRYPT_HOUSEHOLDS_VIEW", "كشف البيانات الشخصية في لوحة المؤشرات")
+    else:
+        select_cols = (
+            "id_hash, id_last4, masked_name, masked_phone, vulnerable_breadwinner, "
+            "critical_health_cases, has_fragile_age_groups, shelter_type, last_aid_date, "
+            "vulnerability_score, category, triggers, entered_by"
+        )
+
+    all_rows = []
+    batch_size = 1000
+    start = 0
+
+    try:
+        while True:
+            res = (
+                supabase.table("households")
+                .select(select_cols)
+                .range(start, start + batch_size - 1)
+                .execute()
+            )
+            batch = res.data or []
+            all_rows.extend(batch)
+            if len(batch) < batch_size:
+                break
+            start += batch_size
+    except Exception as err:
+        st.error(f"❌ خطأ أثناء جلب البيانات من السحابة: {err}")
+        return pd.DataFrame()
+
+    if not all_rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(all_rows)
+    today_ts = pd.Timestamp.today().normalize()
+    df["days_since_last_aid"] = (
+        (today_ts - pd.to_datetime(df["last_aid_date"], errors="coerce"))
+        .dt.days.fillna(999)
+        .clip(lower=0)
+        .astype(int)
     )
 
-    if supabase_connected and supabase is not None:
-        try:
-            supabase.table("households").upsert(clean_records, on_conflict="id_number").execute()
-            return True, "cloud", f"✅ تم تأمين ودمج {len(clean_records)} سجل في قاعدة البيانات السحابية (Supabase)."
-        except Exception as err:
-            return (
-                False,
-                "local_fallback",
-                f"⚠️ تعذر الحفظ في Supabase ({err})، تم الحفظ مؤقتاً في ذاكرة الجلسة المحلية.",
-            )
+    if can_decrypt:
+        df["id_number"] = df["encrypted_id"].apply(decrypt_pii)
+        df["name"] = df["encrypted_name"].apply(decrypt_pii)
+        df["standardized_phone"] = df["encrypted_phone"].apply(decrypt_pii)
+    else:
+        df["id_number"] = "*****" + df["id_last4"].astype(str)
+        df["name"] = df["masked_name"]
+        df["standardized_phone"] = df["masked_phone"]
 
-    return True, "local", f"✅ تم حفظ {len(clean_records)} سجل محلياً في ذاكرة النظام المؤقتة."
+    return df
 
 
-def find_household_by_id(id_number: str) -> dict | None:
-    cleaned_id = re.sub(r"\D", "", clean_numeric_string(id_number))
-    if not cleaned_id:
+def find_household_by_id_secure(id_number: str, reveal_pii: bool = False) -> dict | None:
+    user_role = st.session_state.get("user_role")
+    if user_role not in {"General Manager", "General Supervisor"}:
         return None
 
-    if supabase_connected and supabase is not None:
-        try:
-            res = supabase.table("households").select("*").eq("id_number", cleaned_id).execute()
-            if res.data:
-                return res.data[0]
-        except Exception:
-            pass
+    id_h = hash_id_for_lookup(id_number)
+    is_manager = user_role == "General Manager"
+    can_decrypt = is_manager and reveal_pii
 
-    local_df = st.session_state.db
-    if not local_df.empty:
-        matched = local_df[local_df["id_number"].astype(str) == cleaned_id]
-        if not matched.empty:
-            return matched.iloc[-1].to_dict()
-    return None
+    select_cols = (
+        "*"
+        if can_decrypt
+        else "id_hash, id_last4, masked_name, masked_phone, vulnerable_breadwinner, critical_health_cases, has_fragile_age_groups, shelter_type, last_aid_date, vulnerability_score, category, triggers"
+    )
+
+    try:
+        res = supabase.table("households").select(select_cols).eq("id_hash", id_h).execute()
+        if not res.data:
+            return None
+        row = res.data[0]
+        today_ts = pd.Timestamp.today().normalize()
+        last_dt = pd.to_datetime(row.get("last_aid_date"), errors="coerce")
+        row["days_since_last_aid"] = int(max(0, (today_ts - last_dt).days)) if pd.notna(last_dt) else 999
+
+        if can_decrypt:
+            row["display_name"] = decrypt_pii(row.get("encrypted_name", ""))
+            row["display_phone"] = decrypt_pii(row.get("encrypted_phone", ""))
+        else:
+            row["display_name"] = row.get("masked_name", "—")
+            row["display_phone"] = row.get("masked_phone", "—")
+        return row
+    except Exception as err:
+        st.error(f"❌ خطأ في البحث السحابي: {err}")
+        return None
 
 
-def fetch_aid_deliveries_df() -> pd.DataFrame:
-    if supabase_connected and supabase is not None:
-        try:
-            res = supabase.table("aid_deliveries").select("*").execute()
-            df = pd.DataFrame(res.data)
-            if df.empty:
-                return st.session_state.aid_logs.copy()
-            for col in AID_LOG_COLUMNS:
-                if col not in df.columns:
-                    df[col] = None
-            return df
-        except Exception:
-            return st.session_state.aid_logs.copy()
-    return st.session_state.aid_logs.copy()
+def fetch_aid_deliveries_secure(reveal_pii: bool = False) -> pd.DataFrame:
+    user_role = st.session_state.get("user_role")
+    if user_role not in {"General Manager", "General Supervisor"}:
+        return pd.DataFrame()
+
+    is_manager = user_role == "General Manager"
+    can_decrypt = is_manager and reveal_pii
+
+    if can_decrypt:
+        select_cols = "*"
+        log_security_audit("DECRYPT_AID_LOGS_VIEW", "كشف الملاحظات الميدانية وسجل التسليم")
+    else:
+        select_cols = "delivery_id, id_last4, masked_name, aid_type, quantity, delivery_date, delivered_by, created_at"
+
+    all_rows = []
+    batch_size = 1000
+    start = 0
+
+    try:
+        while True:
+            res = (
+                supabase.table("aid_deliveries")
+                .select(select_cols)
+                .order("created_at", desc=True)
+                .range(start, start + batch_size - 1)
+                .execute()
+            )
+            batch = res.data or []
+            all_rows.extend(batch)
+            if len(batch) < batch_size:
+                break
+            start += batch_size
+    except Exception as err:
+        st.error(f"❌ خطأ في جلب سجل المساعدات: {err}")
+        return pd.DataFrame()
+
+    if not all_rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(all_rows)
+    df["id_number"] = "*****" + df["id_last4"].astype(str)
+    df["household_name"] = df["masked_name"]
+    if can_decrypt and "encrypted_notes" in df.columns:
+        df["notes"] = df["encrypted_notes"].apply(decrypt_pii)
+    else:
+        df["notes"] = "ملاحظات مشفرة 🔒"
+
+    display_order = [
+        "delivery_id",
+        "id_number",
+        "household_name",
+        "aid_type",
+        "quantity",
+        "delivery_date",
+        "notes",
+        "delivered_by",
+        "created_at",
+    ]
+    return df[[c for c in display_order if c in df.columns]]
 
 
-def log_aid_delivery(
-    household: dict,
+def log_aid_delivery_secure(
+    id_number: str,
     aid_type: str,
     quantity: int,
     delivery_dt: date,
     notes: str,
     delivered_by: str,
 ) -> tuple[bool, str]:
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    delivery_record = {
-        "delivery_id": f"AID-{datetime.now().strftime('%Y%m%d%H%M%S')}-{household['id_number'][-4:]}",
-        "id_number": str(household["id_number"]),
-        "household_name": str(household.get("name", "")),
-        "aid_type": aid_type,
-        "quantity": int(quantity),
-        "delivery_date": delivery_dt.isoformat(),
-        "notes": notes.strip(),
-        "delivered_by": delivered_by,
-        "created_at": now_str,
-    }
+    if st.session_state.get("user_role") not in {"General Manager", "General Supervisor"}:
+        return False, "⛔ غير مصرح لك بتسجيل تسليم المساعدات."
 
-    updated_household = build_clean_household_record(
-        {
-            **household,
-            "days_since_last_aid": 0,
-        },
-        entered_by=household.get("entered_by") or delivered_by,
-    )
-    _, _, hh_msg = save_households_records([updated_household])
+    id_h = hash_id_for_lookup(id_number)
+    try:
+        res = supabase.table("households").select("*").eq("id_hash", id_h).execute()
+        if not res.data:
+            return False, "❌ المستفيد غير موجود في قاعدة البيانات."
+        hh = res.data[0]
 
-    st.session_state.aid_logs = pd.concat(
-        [st.session_state.aid_logs, pd.DataFrame([delivery_record])],
-        ignore_index=True,
-    )
+        delivery_record = {
+            "delivery_id": f"AID-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}-{hh['id_last4']}",
+            "id_hash": id_h,
+            "id_last4": hh["id_last4"],
+            "masked_name": hh["masked_name"],
+            "aid_type": aid_type,
+            "quantity": int(quantity),
+            "delivery_date": delivery_dt.isoformat(),
+            "encrypted_notes": encrypt_pii(notes),
+            "delivered_by": delivered_by,
+        }
 
-    if supabase_connected and supabase is not None:
-        try:
-            supabase.table("aid_deliveries").insert(delivery_record).execute()
-            return True, f"✅ تم تسجيل تسليم المساعدة سحابياً وتحديث حالة الأسرة ({updated_household['category']})."
-        except Exception:
-            return (
-                True,
-                f"✅ تم تحديث حالة الأسرة، وحُفظ سجل التسليم محلياً (تأكد من إنشاء جدول aid_deliveries في Supabase لحفظ السجلات التاريخية سحابياً). {hh_msg}",
-            )
+        supabase.table("aid_deliveries").insert(delivery_record).execute()
 
-    return True, f"✅ تم تسجيل تسليم المساعدة محلياً وتحديث تصنيف الأسرة إلى: {updated_household['category']}."
+        new_score, new_cat, new_trig = calculate_vulnerability_score(
+            {
+                "vulnerable_breadwinner": hh["vulnerable_breadwinner"],
+                "critical_health_cases": hh["critical_health_cases"],
+                "has_fragile_age_groups": hh["has_fragile_age_groups"],
+                "shelter_type": hh["shelter_type"],
+                "days_since_last_aid": 0,
+            }
+        )
 
+        supabase.table("households").update(
+            {
+                "last_aid_date": delivery_dt.isoformat(),
+                "vulnerability_score": int(new_score),
+                "category": new_cat,
+                "triggers": new_trig,
+                "updated_at": datetime.utcnow().isoformat(),
+            }
+        ).eq("id_hash", id_h).execute()
+
+        return True, f"✅ تم توثيق التسليم سحابياً وتحديث تصنيف الأسرة إلى: {new_cat}."
+    except Exception as err:
+        return False, f"❌ تعذر إتمام عملية التسليم: {err}"
+
+
+# تهيئة حالة الجلسة
+if "logged_in" not in st.session_state:
+    st.session_state.logged_in = False
+    st.session_state.user_role = None
+    st.session_state.user_email = None
+    st.session_state.user_display_name = None
+
+if "failed_attempts" not in st.session_state:
+    st.session_state.failed_attempts = 0
+    st.session_state.lockout_until = 0.0
+
+directory_users, cloud_users_err = get_directory_users()
 
 # ==================== واجهة تسجيل الدخول الآمنة ====================
 if not st.session_state.logged_in:
     st.markdown(
-        "<h2 style='text-align: center;'>🔑 تسجيل الدخول | نظام الذكاء الإغاثي الموحد (سحابي)</h2>",
+        "<h2 style='text-align: center;'>🔑 تسجيل الدخول | نظام الذكاء الإغاثي الموحد (سحابي مشفّر)</h2>",
         unsafe_allow_html=True,
     )
     st.markdown(
-        "<p style='text-align: center; color: gray;'>GLOBAL GAZA SOLIDARITY — بوابة الوصول المحمية للإدارة والباحثين الميدانيين</p>",
+        "<p style='text-align: center; color: gray;'>GLOBAL GAZA SOLIDARITY — بوابة الوصول المحمية للإدارة والمشرفين والباحثين</p>",
         unsafe_allow_html=True,
     )
 
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
-        if not st.session_state.user_credentials:
+        if time.time() < st.session_state.lockout_until:
+            remaining = int(st.session_state.lockout_until - time.time())
+            st.error(f"🔒 تم قفل تسجيل الدخول مؤقتاً لكثرة المحاولات الخاطئة. يرجى الانتظار {remaining} ثانية.")
+            st.stop()
+
+        if not directory_users:
             st.warning(
                 """⚠️ **النظام مقفل حالياً لأغراض الأمان.**
 يرجى إضافة بريدك الشخصي وكلمة المرور في **Streamlit Secrets** لتفعيل تسجيل الدخول:
@@ -427,46 +782,48 @@ if not st.session_state.logged_in:
             )
         else:
             with st.form("login_form"):
-                email_input = st.text_input(
-                    "البريد الإلكتروني",
-                    placeholder="name@domain.com",
-                ).strip().lower()
-                password_input = st.text_input(
-                    "كلمة المرور",
-                    type="password",
-                    placeholder="••••••••",
-                )
+                email_input = st.text_input("البريد الإلكتروني", placeholder="name@domain.com").strip().lower()
+                password_input = st.text_input("كلمة المرور", type="password", placeholder="••••••••")
                 login_submit = st.form_submit_button("دخول آمن للنظام")
 
                 if login_submit:
-                    if email_input in st.session_state.user_credentials:
-                        stored_data = st.session_state.user_credentials[email_input]
-                        if hmac.compare_digest(str(stored_data["password"]), str(password_input)):
-                            st.session_state.logged_in = True
-                            st.session_state.user_role = stored_data["role"]
-                            st.session_state.user_email = email_input
-                            st.session_state.user_display_name = stored_data.get("name", email_input)
-                            st.success(f"أهلاً بك {st.session_state.user_display_name}!")
-                            st.rerun()
-                        else:
-                            st.error("❌ بيانات الدخول غير صحيحة!")
+                    ok_auth, user_info = authenticate_user(email_input, password_input)
+                    if ok_auth and user_info is not None:
+                        st.session_state.failed_attempts = 0
+                        st.session_state.logged_in = True
+                        st.session_state.user_role = user_info["role"]
+                        st.session_state.user_email = user_info["email"]
+                        st.session_state.user_display_name = user_info["name"]
+                        log_security_audit("LOGIN_SUCCESS", f"تسجيل دخول {user_info['email']}")
+                        st.success(f"أهلاً بك {st.session_state.user_display_name}!")
+                        st.rerun()
                     else:
+                        st.session_state.failed_attempts += 1
+                        if st.session_state.failed_attempts >= 5:
+                            st.session_state.lockout_until = time.time() + 120
+                            st.session_state.failed_attempts = 0
+                        else:
+                            time.sleep(1.5)
                         st.error("❌ بيانات الدخول غير صحيحة!")
 
 # ==================== واجهة النظام بعد تسجيل الدخول ====================
 else:
+    user_role = st.session_state.user_role
+    is_manager = user_role == "General Manager"
+    is_supervisor = user_role == "General Supervisor"
+    is_researcher = user_role == "Data Entry"
     current_user_tag = f"{st.session_state.user_display_name} ({st.session_state.user_email})"
+    gm_identities = get_manager_identities(directory_users)
 
     # الشريط العلوي التفاعلي
     col_title, col_user, col_logout = st.columns([5, 4, 2])
     with col_title:
         st.title("🇵🇸 نظام الذكاء الإغاثي الموحد السحابي")
-        st.caption("GLOBAL GAZA SOLIDARITY — منصة توحيد البيانات الإغاثية ومكافحة التكرار")
+        st.caption("GLOBAL GAZA SOLIDARITY — منصة توحيد البيانات الإغاثية المشفرة ومكافحة التكرار")
     with col_user:
-        role_ar = "مدير عام 👑" if st.session_state.user_role == "General Manager" else "باحث ميداني / مدخل بيانات ✍️"
-        cloud_status = "متصل بـ Supabase ✅" if supabase_connected else "تخزين مؤقت محلي ⚠️"
+        role_ar = ROLE_LABELS.get(user_role, "باحث ميداني ✍️")
         st.markdown(f"**👤 الحساب:** `{st.session_state.user_display_name}` ({st.session_state.user_email})")
-        st.markdown(f"**🛡️ الصلاحية:** {role_ar} | **☁️ السحابة:** {cloud_status}")
+        st.markdown(f"**🛡️ الصلاحية:** {role_ar} | **🔐 التشفير:** نشط (AES/HMAC) ✅")
     with col_logout:
         st.write("")
         if st.button("تسجيل الخروج 🚪", key="logout_btn"):
@@ -476,19 +833,8 @@ else:
             st.session_state.user_display_name = None
             st.rerun()
 
-    # دليل الربط السحابي في حال غياب مفاتيح Supabase
-    if not supabase_connected:
-        st.info(
-            """📢 **تنبيه الإطلاق:** النظام يعمل حالياً بنمط التخزين المؤقت المحلي بدون أي توقف.
-لربطه بقاعدة بيانات Supabase السحابية لإطلاق الموقع رسمياً، يرجى التوجه إلى **Streamlit Secrets** وإضافة المتغيرين التاليين:
-
-`SUPABASE_URL = "رابط المشروع هنا"`
-
-`SUPABASE_KEY = "مفتاح الآي بي آي هنا"`"""
-        )
-
     # توزيع التبويبات حسب الصلاحيات
-    if st.session_state.user_role == "General Manager":
+    if is_manager:
         tab1, tab2, tab3, tab4, tab5 = st.tabs(
             [
                 "📊 لوحة المؤشرات الحية",
@@ -498,41 +844,56 @@ else:
                 "⚙️ واجهة تحكم المدير",
             ]
         )
-    else:
-        st.warning(
-            "⚠️ صلاحياتك كباحث ميداني تتيح لك الإدخال الفردي والجماعي والتحقق/تسجيل تسليم المساعدات لمكافحة التكرار مع حماية خصوصية السجل العام."
-        )
-        tab2, tab3, tab4 = st.tabs(
+    elif is_supervisor:
+        tab1, tab2, tab3, tab4, tab5 = st.tabs(
             [
+                "📊 لوحة المؤشرات الحية",
                 "📥 بوابة معالجة الملفات (Bulk)",
                 "✍️ إدخال حالة فردية",
                 "📦 تتبع تسليم المساعدات",
+                "👥 إدارة الأعضاء",
             ]
         )
-        tab1, tab5 = None, None
+    else:
+        st.info(
+            "🛡️ صلاحيات الباحث الميداني: يمكنك إضافة حالات أسر جديدة (فردياً أو جماعياً) فقط. يتم تشفير البيانات وحفظها عبر قناة إدراج معزولة تمنع قراءة أو تعديل السجلات القائمة."
+        )
+        tab2, tab3 = st.tabs(
+            [
+                "📥 بوابة معالجة الملفات (Bulk)",
+                "✍️ إدخال حالة فردية",
+            ]
+        )
+        tab1, tab4, tab5 = None, None, None
 
-    # 1. لوحة المؤشرات للمدير العام
+    # 1. لوحة المؤشرات (للمدير العام والمشرف العام)
     if tab1 is not None:
         with tab1:
             st.subheader("📊 مؤشرات الأداء الحية ومراقبة العمليات")
-            db_df = fetch_households_df()
-            aid_df = fetch_aid_deliveries_df()
+
+            reveal_pii_dash = False
+            if is_manager:
+                reveal_pii_dash = st.checkbox(
+                    "🔓 فك تشفير وكشف البيانات الشخصية الكاملة (للمدير العام فقط - يُسجل في سجل التدقيق)",
+                    value=False,
+                    key="dash_reveal_pii",
+                )
+
+            db_df = fetch_households_secure(reveal_pii=reveal_pii_dash)
+            aid_df = fetch_aid_deliveries_secure(reveal_pii=reveal_pii_dash)
+
+            if is_supervisor and not db_df.empty:
+                db_df = mask_manager_references(db_df, "entered_by", gm_identities)
+            if is_supervisor and not aid_df.empty:
+                aid_df = mask_manager_references(aid_df, "delivered_by", gm_identities)
 
             if db_df.empty:
                 st.info("قاعدة البيانات الموحدة فارغة حالياً. ابدأ بإدخال الحالات الفردية أو رفع كشف جماعي.")
             else:
-                db_df["days_since_last_aid_num"] = (
-                    pd.to_numeric(db_df["days_since_last_aid"], errors="coerce").fillna(0).astype(int)
-                )
-                db_df["vulnerability_score_num"] = (
-                    pd.to_numeric(db_df["vulnerability_score"], errors="coerce").fillna(0).astype(int)
-                )
-                db_df["vulnerable_breadwinner_bool"] = db_df["vulnerable_breadwinner"].apply(parse_bool)
-
                 total_families = len(db_df)
                 families_in_tents = len(db_df[db_df["shelter_type"].isin(["خيمة", "عراء", "خيمة قماشية"])])
-                vulnerable_bw = len(db_df[db_df["vulnerable_breadwinner_bool"]])
-                covered = len(db_df[db_df["days_since_last_aid_num"] <= 30])
+                vulnerable_bw = len(db_df[db_df["vulnerable_breadwinner"].apply(parse_bool)])
+                covered = len(db_df[db_df["days_since_last_aid"] <= 30])
                 critical_a = len(db_df[db_df["category"].astype(str).str.startswith("A")])
 
                 col1, col2, col3, col4, col5 = st.columns(5)
@@ -543,10 +904,18 @@ else:
                 col5.metric("معدل التغطية (≤ 30 يوماً)", f"{(covered / total_families) * 100:.1f}%")
 
                 st.markdown("---")
-                st.markdown("### 🔍 تصفية وبحث في السجل الموحد")
+                st.markdown("### 🔍 تصفية السجل الموحد")
+
                 f_col1, f_col2, f_col3 = st.columns(3)
                 with f_col1:
-                    search_query = st.text_input("بحث برقم الهوية أو الاسم", key="dash_search").strip()
+                    if is_manager and reveal_pii_dash:
+                        search_query = st.text_input("بحث برقم الهوية أو الاسم", key="dash_search").strip()
+                    else:
+                        search_query = st.text_input(
+                            "بحث برقم الهوية الكامل (9 خانات فقط)",
+                            max_chars=9,
+                            key="dash_search_hash",
+                        ).strip()
                 with f_col2:
                     categories_list = ["الكل"] + sorted(db_df["category"].dropna().astype(str).unique().tolist())
                     selected_cat = st.selectbox("تصفية حسب تصنيف الهشاشة", categories_list, key="dash_cat")
@@ -556,21 +925,46 @@ else:
 
                 filtered_df = db_df.copy()
                 if search_query:
-                    filtered_df = filtered_df[
-                        filtered_df["id_number"].astype(str).str.contains(search_query, na=False)
-                        | filtered_df["name"].astype(str).str.contains(search_query, case=False, na=False)
-                    ]
+                    if is_manager and reveal_pii_dash:
+                        filtered_df = filtered_df[
+                            filtered_df["id_number"].astype(str).str.contains(search_query, na=False)
+                            | filtered_df["name"].astype(str).str.contains(search_query, case=False, na=False)
+                        ]
+                    else:
+                        cleaned_sq = re.sub(r"\D", "", search_query)
+                        if len(cleaned_sq) == 9:
+                            target_hash = hash_id_for_lookup(cleaned_sq)
+                            filtered_df = filtered_df[filtered_df["id_hash"] == target_hash]
+                        else:
+                            st.warning("⚠️ للبحث عن حالة، أدخل رقم الهوية الكامل المكون من 9 خانات.")
+                            filtered_df = filtered_df.iloc[0:0]
+
                 if selected_cat != "الكل":
                     filtered_df = filtered_df[filtered_df["category"].astype(str) == selected_cat]
                 if selected_shelter != "الكل":
                     filtered_df = filtered_df[filtered_df["shelter_type"].astype(str) == selected_shelter]
 
-                display_cols = [c for c in HOUSEHOLD_COLUMNS if c in filtered_df.columns]
-                st.dataframe(filtered_df[display_cols], width="stretch")
+                view_cols = [
+                    "id_number",
+                    "name",
+                    "standardized_phone",
+                    "vulnerable_breadwinner",
+                    "critical_health_cases",
+                    "has_fragile_age_groups",
+                    "shelter_type",
+                    "days_since_last_aid",
+                    "vulnerability_score",
+                    "category",
+                    "triggers",
+                    "entered_by",
+                ]
+                view_df = filtered_df[[c for c in view_cols if c in filtered_df.columns]].copy()
 
-                csv_export = filtered_df[display_cols].to_csv(index=False).encode("utf-8-sig")
+                st.dataframe(view_df, use_container_width=True)
+
+                csv_export = view_df.to_csv(index=False).encode("utf-8-sig")
                 st.download_button(
-                    label="⬇️ تصدير السجل المصفى (CSV متوافق مع Excel)",
+                    label="⬇️ تصدير السجل المعروض (CSV متوافق مع Excel)",
                     data=csv_export,
                     file_name=f"relief_households_{date.today().isoformat()}.csv",
                     mime="text/csv",
@@ -579,11 +973,14 @@ else:
                 if not aid_df.empty:
                     st.markdown("---")
                     st.markdown(f"### 📦 ملخص تسليم المساعدات المسجلة ({len(aid_df)} عملية)")
-                    st.dataframe(aid_df, width="stretch")
+                    st.dataframe(aid_df, use_container_width=True)
 
     # 2. بوابة الرفع الجماعية (Bulk)
     with tab2:
         st.subheader("📥 رفع وتحليل الكشوفات الجماعية")
+        if is_researcher:
+            st.caption("ملاحظة: بصفتك باحثاً ميدانياً، سيتم تشفير وحفظ الأسر الجديدة فقط واستبعاد أي هوية مسجلة مسبقاً.")
+
         sample_df = pd.DataFrame(
             [
                 {
@@ -619,14 +1016,14 @@ else:
                     df = pd.read_excel(uploaded_file, dtype={"id_number": str, "phone": str})
 
                 st.write(f"تمت قراءة **{len(df)}** سجل. معاينة الأسطر الأولى:")
-                st.dataframe(df.head(5), width="stretch")
+                st.dataframe(df.head(5), use_container_width=True)
 
                 required_cols = {"id_number", "name"}
                 missing_cols = required_cols - set(df.columns)
                 if missing_cols:
                     st.error(f"❌ الملف يفتقد للأعمدة الإلزامية التالية: {', '.join(missing_cols)}")
                 else:
-                    if st.button("🚀 تشغيل محرك الفحص والدمج", key="run_bulk_btn"):
+                    if st.button("🚀 تشغيل محرك الفحص والتشفير والحفظ", key="run_bulk_btn"):
                         accepted = []
                         rejected = []
 
@@ -655,22 +1052,46 @@ else:
                                 )
                                 continue
 
-                            clean_rec = build_clean_household_record(rec, entered_by=current_user_tag)
-                            accepted.append(clean_rec)
+                            enc_rec = build_encrypted_household_record(rec, entered_by=current_user_tag)
+                            enc_rec["_plain_id"] = raw_id
+                            enc_rec["_plain_name"] = raw_name
+                            accepted.append(enc_rec)
 
                         if accepted:
-                            dedup_df = pd.DataFrame(accepted).drop_duplicates(subset=["id_number"], keep="last")
+                            dedup_df = pd.DataFrame(accepted).drop_duplicates(subset=["id_hash"], keep="last")
                             dedup_records = dedup_df.to_dict(orient="records")
-                            ok, _, msg = save_households_records(dedup_records)
-                            if ok:
-                                st.success(msg)
-                            else:
-                                st.warning(msg)
+
+                            if is_researcher:
+                                existing_hashes = get_existing_id_hashes([r["id_hash"] for r in dedup_records])
+                                new_only = []
+                                for r in dedup_records:
+                                    if r["id_hash"] in existing_hashes:
+                                        rejected.append(
+                                            {
+                                                "id_number": r["_plain_id"],
+                                                "name": r["_plain_name"],
+                                                "rejection_reason": "الهوية مسجلة مسبقاً (لا تملك صلاحية تعديل السجلات القائمة)",
+                                            }
+                                        )
+                                    else:
+                                        new_only.append(r)
+                                dedup_records = new_only
+
+                            for r in dedup_records:
+                                r.pop("_plain_id", None)
+                                r.pop("_plain_name", None)
+
+                            if dedup_records:
+                                ok, msg = save_households_records_strict(dedup_records, allow_update=not is_researcher)
+                                if ok:
+                                    st.success(msg)
+                                else:
+                                    st.error(msg)
 
                         if rejected:
-                            st.warning(f"⚠️ تم استبعاد {len(rejected)} سجل لخلل في دقة البيانات أو رقم الهوية.")
+                            st.warning(f"⚠️ تم استبعاد {len(rejected)} سجل.")
                             rejected_df = pd.DataFrame(rejected)
-                            st.dataframe(rejected_df, width="stretch")
+                            st.dataframe(rejected_df, use_container_width=True)
                             st.download_button(
                                 label="⬇️ تحميل كشف السجلات المستبعدة",
                                 data=rejected_df.to_csv(index=False).encode("utf-8-sig"),
@@ -683,7 +1104,11 @@ else:
 
     # 3. إدخال حالة فردية سريعة
     with tab3:
-        st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
+        if is_researcher:
+            st.subheader("✍️ تسجيل حالة أسرة جديدة (إضافة مشفرة فقط)")
+        else:
+            st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
+
         with st.form("household_form"):
             col_a, col_b = st.columns(2)
             with col_a:
@@ -700,197 +1125,259 @@ else:
                 f_age = st.checkbox("وجود رضع أو كبار سن في نفس المسكن")
                 days_aid = st.number_input("الأيام المنقضية منذ آخر مساعدة", min_value=0, max_value=3650, value=0)
 
-            submit = st.form_submit_button("💾 حفظ السجل وتصنيف الهشاشة")
+            submit = st.form_submit_button("🔐 تشفير وحفظ السجل وتصنيف الهشاشة")
             if submit:
                 if not validate_palestinian_id(id_num):
                     st.error("❌ رقم الهوية غير صالح! يجب إدخال 9 خانات دقيقة ومطابقة لخوارزمية Luhn.")
                 elif not name.strip():
                     st.error("❌ يرجى كتابة الاسم الرباعي للمستفيد لحفظ السجل.")
                 else:
-                    existing = find_household_by_id(id_num)
-                    record = build_clean_household_record(
-                        {
-                            "id_number": id_num,
-                            "name": name.strip(),
-                            "phone": phone.strip(),
-                            "vulnerable_breadwinner": v_bw,
-                            "critical_health_cases": c_health,
-                            "has_fragile_age_groups": f_age,
-                            "shelter_type": shelter,
-                            "days_since_last_aid": days_aid,
-                        },
-                        entered_by=current_user_tag,
-                    )
-                    ok, _, msg = save_households_records([record])
-                    if existing:
-                        st.info(f"🔄 تم العثور على سجل سابق للهوية `{record['id_number']}` وتم تحديثه لمنع التكرار.")
-                    if ok:
-                        st.success(f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']})")
-                    else:
-                        st.warning(f"{msg} | التصنيف التلقائي: **{record['category']}**")
-                    if record["triggers"]:
-                        st.caption(f"مبررات التصنيف: {record['triggers']}")
+                    cleaned_id = re.sub(r"\D", "", clean_numeric_string(id_num))
+                    id_h = hash_id_for_lookup(cleaned_id)
+                    already_exists = bool(get_existing_id_hashes([id_h]))
 
-    # 4. تتبع تسليم المساعدات ومكافحة التكرار
-    with tab4:
-        st.subheader("📦 تتبع تسليم المساعدات والتحقق من الاستحقاق")
-        st.markdown("ابحث برقم الهوية للتحقق من آخر مساعدة مستلمة ومنع الازدواجية قبل الصرف، ثم وثّق عملية التسليم.")
-
-        col_search, col_btn = st.columns([3, 1])
-        with col_search:
-            lookup_id = st.text_input("رقم هوية رب الأسرة للتحقق والصرف", max_chars=9, key="aid_lookup_id")
-        with col_btn:
-            st.write("")
-            st.write("")
-            search_pressed = st.button("🔎 فحص الأهلية", key="aid_lookup_btn")
-
-        if search_pressed or lookup_id.strip():
-            cleaned_lookup = re.sub(r"\D", "", lookup_id.strip())
-            if cleaned_lookup and not validate_palestinian_id(cleaned_lookup):
-                st.error("❌ رقم الهوية المدخل غير صالح وفق خوارزمية Luhn.")
-            elif cleaned_lookup:
-                found_hh = find_household_by_id(cleaned_lookup)
-                if found_hh is None:
-                    st.warning("⚠️ هذا المستفيد غير مسجل في قاعدة البيانات بعد. يرجى تسجيله أولاً في تبويب 'إدخال حالة فردية'.")
-                else:
-                    days_last = safe_int(found_hh.get("days_since_last_aid", 0))
-                    st.markdown(
-                        f"""
-                        - **الاسم:** {found_hh.get('name', '—')}
-                        - **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)})
-                        - **المأوى:** {found_hh.get('shelter_type', '—')} | **الجوال الموحد:** `{found_hh.get('standardized_phone', '—')}`
-                        - **الأيام منذ آخر مساعدة:** `{days_last}` يوم
-                        """
-                    )
-
-                    if days_last <= 30:
+                    if is_researcher and already_exists:
                         st.error(
-                            f"⛔ تنبيه تكرار محتمل: هذه الأسرة استلمت مساعدة قبل {days_last} يوماً فقط (أقل من 30 يوماً)."
+                            "⛔ رقم الهوية هذا مسجل مسبقاً في النظام. بصفتك باحثاً ميدانياً لا تملك صلاحية تعديل السجلات القائمة؛ يرجى مراجعة المشرف العام أو المدير العام."
                         )
                     else:
-                        st.success(f"✅ الأسرة مؤهلة للصرف (مرّ {days_last} يوماً منذ آخر مساعدة).")
-
-                    with st.form("aid_delivery_form"):
-                        aid_type = st.selectbox(
-                            "نوع المساعدة المسلمة",
-                            ["سلة غذائية", "حقيبة صحية/نظافة", "مساعدة نقدية", "خيمة/مستلزمات إيواء", "أدوية ومستلزمات طبية", "طرود أطفال/حليب"],
+                        record = build_encrypted_household_record(
+                            {
+                                "id_number": cleaned_id,
+                                "name": name.strip(),
+                                "phone": phone.strip(),
+                                "vulnerable_breadwinner": v_bw,
+                                "critical_health_cases": c_health,
+                                "has_fragile_age_groups": f_age,
+                                "shelter_type": shelter,
+                                "days_since_last_aid": days_aid,
+                            },
+                            entered_by=current_user_tag,
                         )
-                        col_q, col_d = st.columns(2)
-                        with col_q:
-                            quantity = st.number_input("الكمية / عدد الطرود", min_value=1, max_value=100, value=1)
-                        with col_d:
-                            delivery_dt = st.date_input("تاريخ التسليم", value=date.today())
-                        notes = st.text_area("ملاحظات ميدانية (اختياري)", placeholder="رقم الكوبون، اسم نقطة التوزيع، إلخ...")
-                        confirm_aid = st.form_submit_button("✅ تأكيد تسجيل تسليم المساعدة")
-
-                        if confirm_aid:
-                            _, aid_msg = log_aid_delivery(
-                                household=found_hh,
-                                aid_type=aid_type,
-                                quantity=int(quantity),
-                                delivery_dt=delivery_dt,
-                                notes=notes,
-                                delivered_by=current_user_tag,
+                        ok, msg = save_households_records_strict([record], allow_update=not is_researcher)
+                        if ok:
+                            if already_exists and not is_researcher:
+                                st.info(f"🔄 تم تحديث السجل السابق للهوية المنتهية بـ `{record['id_last4']}` لمنع التكرار.")
+                            st.success(
+                                f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']})"
                             )
-                            st.success(aid_msg)
+                            if record["triggers"]:
+                                st.caption(f"مبررات التصنيف: {record['triggers']}")
+                        else:
+                            st.error(msg)
 
-        st.markdown("---")
-        st.markdown("### 🧾 سجل عمليات التسليم الأخيرة")
-        aid_logs_df = fetch_aid_deliveries_df()
-        if aid_logs_df.empty:
-            st.info("لا توجد عمليات تسليم مساعدات موثقة حتى الآن.")
-        else:
-            if st.session_state.user_role != "General Manager":
-                aid_logs_view = aid_logs_df[aid_logs_df["delivered_by"] == current_user_tag]
+    # 4. تتبع تسليم المساعدات ومكافحة التكرار (للمدير العام والمشرف العام فقط)
+    if tab4 is not None:
+        with tab4:
+            st.subheader("📦 تتبع تسليم المساعدات والتحقق من الاستحقاق")
+            st.markdown("أدخل رقم الهوية الكامل (9 خانات) للتحقق من الاستحقاق ومنع الازدواجية قبل الصرف، ثم وثّق عملية التسليم.")
+
+            col_search, col_btn = st.columns([3, 1])
+            with col_search:
+                lookup_id = st.text_input("رقم هوية رب الأسرة (9 خانات كاملة)", max_chars=9, key="aid_lookup_id")
+            with col_btn:
+                st.write("")
+                st.write("")
+                search_pressed = st.button("🔎 فحص الأهلية", key="aid_lookup_btn")
+
+            cleaned_lookup = re.sub(r"\D", "", lookup_id.strip())
+            if search_pressed or cleaned_lookup:
+                if cleaned_lookup and len(cleaned_lookup) != 9:
+                    st.info("يرجى إدخال رقم الهوية كاملاً (9 خانات) للتحقق.")
+                elif cleaned_lookup and not validate_palestinian_id(cleaned_lookup):
+                    st.error("❌ رقم الهوية المدخل غير صالح وفق خوارزمية Luhn.")
+                elif cleaned_lookup:
+                    found_hh = find_household_by_id_secure(cleaned_lookup, reveal_pii=is_manager)
+                    if found_hh is None:
+                        st.warning("⚠️ هذا المستفيد غير مسجل في قاعدة البيانات بعد.")
+                    else:
+                        days_last = found_hh.get("days_since_last_aid", 0)
+                        st.markdown(
+                            f"""
+- **المستفيد:** {found_hh.get('display_name', '—')}
+- **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)})
+- **المأوى:** {found_hh.get('shelter_type', '—')} | **الجوال:** `{found_hh.get('display_phone', '—')}`
+- **الأيام منذ آخر مساعدة:** `{days_last}` يوم
+                            """
+                        )
+
+                        if days_last <= 30:
+                            st.error(
+                                f"⛔ تنبيه تكرار محتمل: هذه الأسرة استلمت مساعدة قبل {days_last} يوماً فقط (أقل من 30 يوماً)."
+                            )
+                        else:
+                            st.success(f"✅ الأسرة مؤهلة للصرف (مرّ {days_last} يوماً منذ آخر مساعدة).")
+
+                        with st.form("aid_delivery_form"):
+                            aid_type = st.selectbox(
+                                "نوع المساعدة المسلمة",
+                                [
+                                    "سلة غذائية",
+                                    "حقيبة صحية/نظافة",
+                                    "مساعدة نقدية",
+                                    "خيمة/مستلزمات إيواء",
+                                    "أدوية ومستلزمات طبية",
+                                    "طرود أطفال/حليب",
+                                ],
+                            )
+                            col_q, col_d = st.columns(2)
+                            with col_q:
+                                quantity = st.number_input("الكمية / عدد الطرود", min_value=1, max_value=100, value=1)
+                            with col_d:
+                                delivery_dt = st.date_input("تاريخ التسليم", value=date.today())
+                            notes = st.text_area(
+                                "ملاحظات ميدانية سرية (تُشفّر وتُحفظ للإدارة فقط)",
+                                placeholder="رقم الكوبون، اسم نقطة التوزيع، إلخ...",
+                            )
+                            confirm_aid = st.form_submit_button("✅ تأكيد تسجيل تسليم المساعدة")
+
+                            if confirm_aid:
+                                ok_log, aid_msg = log_aid_delivery_secure(
+                                    id_number=cleaned_lookup,
+                                    aid_type=aid_type,
+                                    quantity=int(quantity),
+                                    delivery_dt=delivery_dt,
+                                    notes=notes,
+                                    delivered_by=current_user_tag,
+                                )
+                                if ok_log:
+                                    st.success(aid_msg)
+                                else:
+                                    st.error(aid_msg)
+
+            st.markdown("---")
+            st.markdown("### 🧾 سجل عمليات التسليم")
+            reveal_aid_pii = False
+            if is_manager:
+                reveal_aid_pii = st.checkbox(
+                    "🔓 فك تشفير الملاحظات الميدانية (للمدير العام فقط - يُسجل في سجل التدقيق)",
+                    value=False,
+                    key="aid_reveal_pii",
+                )
+
+            aid_logs_df = fetch_aid_deliveries_secure(reveal_pii=reveal_aid_pii)
+            if aid_logs_df.empty:
+                st.info("لا توجد عمليات تسليم مساعدات موثقة حتى الآن.")
             else:
-                aid_logs_view = aid_logs_df
+                if is_supervisor:
+                    aid_logs_df = mask_manager_references(aid_logs_df, "delivered_by", gm_identities)
+                st.dataframe(aid_logs_df, use_container_width=True)
 
-            if aid_logs_view.empty:
-                st.info("لم تقم بتوثيق أي عمليات تسليم في هذه الجلسة بعد.")
-            else:
-                st.dataframe(aid_logs_view, width="stretch")
-
-    # 5. واجهة تحكم المدير (إدارة المستخدمين وتهيئة السحابة)
+    # 5. إدارة الأعضاء / واجهة تحكم المدير
     if tab5 is not None:
         with tab5:
-            st.subheader("⚙️ واجهة تحكم المدير العام لإدارة حسابات الموظفين")
+            if is_manager:
+                st.subheader("⚙️ واجهة تحكم المدير العام لإدارة الحسابات والتدقيق الأمني")
+                allowed_roles_to_add = ["Data Entry", "General Supervisor", "General Manager"]
+            else:
+                st.subheader("👥 إدارة الأعضاء (صلاحية مشرف عام)")
+                st.info("🛡️ بصفتك مشرفاً عاماً يمكنك إضافة وإدارة الأعضاء الميدانيين فقط، ولا يمكنك الوصول لبيانات المدير العام.")
+                allowed_roles_to_add = ["Data Entry"]
+
+            if cloud_users_err:
+                st.error(f"⚠️ تعذر الوصول إلى جدول `app_users` في Supabase ({cloud_users_err}).")
+
             col_add, col_list = st.columns([4, 6])
 
             with col_add:
-                st.markdown("### ➕ تسجيل حساب مستخدم جديد")
+                st.markdown("### ➕ تسجيل عضو / مستخدم جديد")
                 with st.form("add_user_form"):
-                    new_name = st.text_input("اسم الموظف / الباحث الميداني")
-                    new_email = st.text_input(
-                        "البريد الإلكتروني المخصص للدخول",
-                        placeholder="user@domain.com",
-                    ).strip().lower()
-                    new_pass = st.text_input("تعيين كلمة المرور", type="password")
+                    new_name = st.text_input("اسم الموظف / العضو")
+                    new_email = st.text_input("البريد الإلكتروني المخصص للدخول", placeholder="user@domain.com").strip().lower()
+                    new_pass = st.text_input("تعيين كلمة المرور (8 خانات على الأقل)", type="password")
                     new_role = st.selectbox(
                         "الصلاحية",
-                        ["Data Entry", "General Manager"],
-                        format_func=lambda r: "باحث ميداني / مدخل بيانات ✍️" if r == "Data Entry" else "مدير عام 👑",
+                        allowed_roles_to_add,
+                        format_func=lambda r: ROLE_LABELS.get(r, r),
                     )
 
                     add_submit = st.form_submit_button("تأكيد وتسجيل الحساب")
                     if add_submit:
                         if not new_name.strip() or not new_email or not new_pass:
                             st.error("❌ الرجاء إدخال جميع الحقول.")
-                        elif new_email in st.session_state.user_credentials:
-                            st.error("❌ هذا البريد الإلكتروني مسجل بالفعل!")
+                        elif len(new_pass) < 8:
+                            st.error("❌ كلمة المرور قصيرة جداً! يجب أن تكون 8 خانات على الأقل.")
+                        elif new_email in directory_users:
+                            target_role = directory_users[new_email].get("role")
+                            if is_supervisor and target_role == "General Manager":
+                                st.error("❌ تعذر تسجيل هذا البريد الإلكتروني. يرجى استخدام بريد آخر.")
+                            else:
+                                st.error("❌ هذا البريد الإلكتروني مسجل بالفعل!")
                         else:
-                            st.session_state.user_credentials[new_email] = {
-                                "password": new_pass,
-                                "role": new_role,
-                                "name": new_name.strip(),
-                                "from_secrets": False,
-                            }
-                            st.success(f"✅ تم بنجاح تسجيل الحساب الجديد لـ {new_name.strip()}!")
-                            st.rerun()
+                            ok_save, save_msg = save_new_user(
+                                email=new_email,
+                                name=new_name.strip(),
+                                plain_password=new_pass,
+                                role=new_role,
+                                created_by=current_user_tag,
+                            )
+                            if ok_save:
+                                st.success(save_msg)
+                                st.rerun()
+                            else:
+                                st.error(save_msg)
 
             with col_list:
-                st.markdown("### 📋 قائمة الحسابات النشطة بالنظام")
+                st.markdown("### 📋 قائمة الأعضاء النشطين")
                 users_data = []
-                for email, info in st.session_state.user_credentials.items():
+                deletable_emails = []
+
+                for email, info in directory_users.items():
+                    row_role = info.get("role", "Data Entry")
+                    if is_supervisor and row_role == "General Manager":
+                        continue
+
+                    pw_status = "محمية عبر Secrets 🔒" if info.get("from_secrets") else "مشفرة بالسحابة (PBKDF2) ☁️🔒"
                     users_data.append(
                         {
                             "اسم المستخدم": info["name"],
                             "البريد الإلكتروني": email,
-                            "حالة كلمة المرور": "محمية عبر Secrets 🔒" if info.get("from_secrets") else "مُدارة بالجلسة 🔒",
-                            "الدور والصلاحية": "مدير عام 👑" if info["role"] == "General Manager" else "باحث ميداني ✍️",
+                            "حالة كلمة المرور": pw_status,
+                            "الدور والصلاحية": ROLE_LABELS.get(row_role, row_role),
                         }
                     )
-                st.table(pd.DataFrame(users_data))
 
-            with st.expander("🗄️ أوامر SQL لإنشاء الجداول المطلوبة في Supabase (عند الحاجة)"):
-                st.code(
-                    """
-create table if not exists public.households (
-    id_number text primary key,
-    name text not null,
-    phone text,
-    standardized_phone text,
-    vulnerable_breadwinner boolean default false,
-    critical_health_cases boolean default false,
-    has_fragile_age_groups boolean default false,
-    shelter_type text,
-    days_since_last_aid integer default 0,
-    vulnerability_score integer default 0,
-    category text,
-    triggers text,
-    entered_by text
-);
+                    if not info.get("from_secrets"):
+                        if is_manager and email != st.session_state.user_email:
+                            deletable_emails.append(email)
+                        elif is_supervisor and row_role == "Data Entry":
+                            deletable_emails.append(email)
 
-create table if not exists public.aid_deliveries (
-    delivery_id text primary key,
-    id_number text references public.households(id_number) on delete cascade,
-    household_name text,
-    aid_type text not null,
-    quantity integer default 1,
-    delivery_date text not null,
-    notes text,
-    delivered_by text,
-    created_at text
-);
-                    """.strip(),
-                    language="sql",
-                )
+                if users_data:
+                    st.table(pd.DataFrame(users_data))
+                else:
+                    st.info("لا توجد حسابات أعضاء مسجلة حالياً.")
+
+                if deletable_emails:
+                    st.markdown("#### 🗑️ إزالة عضو")
+                    del_col1, del_col2 = st.columns([3, 1])
+                    with del_col1:
+                        target_del = st.selectbox("اختر البريد المراد إزالته", deletable_emails, key="del_user_select")
+                    with del_col2:
+                        st.write("")
+                        st.write("")
+                        if st.button("حذف الحساب", key="del_user_btn"):
+                            ok_del, msg_del = delete_user_account(target_del)
+                            if ok_del:
+                                st.success(msg_del)
+                                st.rerun()
+                            else:
+                                st.error(msg_del)
+
+            if is_manager:
+                st.markdown("---")
+                with st.expander("🛡️ سجل التدقيق الأمني (Audit Logs - آخر 50 عملية حساسة)"):
+                    try:
+                        audit_res = (
+                            supabase.table("audit_logs")
+                            .select("*")
+                            .order("created_at", desc=True)
+                            .limit(50)
+                            .execute()
+                        )
+                        if audit_res.data:
+                            st.dataframe(pd.DataFrame(audit_res.data), use_container_width=True)
+                        else:
+                            st.info("لا توجد أحداث مسجلة في سجل التدقيق بعد.")
+                    except Exception as err:
+                        st.warning(f"تعذر جلب سجل التدقيق: {err}")
