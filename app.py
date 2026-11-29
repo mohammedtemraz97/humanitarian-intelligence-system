@@ -3,7 +3,7 @@ import pandas as pd
 import re
 import numpy as np
 
-st.set_page_config(page_title="نظام الذكاء الإغاثي الموحد", layout="wide", page_icon="📊")
+st.set_page_config(page_title="نظام الذكاء الإغاثي الموحد", layout="wide", page_icon="🇵🇸")
 
 # 1. دالة التحقق من الهوية (Luhn Algorithm)
 def validate_palestinian_id(identity_number: str) -> bool:
@@ -63,118 +63,229 @@ def calculate_vulnerability_score(row: dict) -> tuple:
         category = "D (مستقر نسبياً)"
     return score, category, ", ".join(reasons)
 
-# تهيئة قاعدة البيانات في جلسة المستخدم
+# تهيئة قاعدة البيانات المركزية ومستودع الحسابات الافتراضي
 if 'db' not in st.session_state:
     st.session_state.db = pd.DataFrame(columns=[
-        'id_number', 'name', 'phone', 'standardized_phone', 
-        'vulnerable_breadwinner', 'critical_health_cases', 
-        'has_fragile_age_groups', 'shelter_type', 
-        'days_since_last_aid', 'vulnerability_score', 'category', 'triggers'
+        'id_number', 'name', 'phone', 'standardized_phone',
+        'vulnerable_breadwinner', 'critical_health_cases',
+        'has_fragile_age_groups', 'shelter_type',
+        'days_since_last_aid', 'vulnerability_score', 'category', 'triggers', 'entered_by'
     ])
 
-st.title("🇵🇸 نظام الذكاء الإغاثي الموحد - قطاع غزة")
-st.markdown("### منصة إدارة المستفيدين الذكية وتقييم الهشاشة ومنع تكرار المساعدات")
+# إدارة بيانات المستخدمين وحساباتهم الإضافية ديناميكياً
+if 'user_credentials' not in st.session_state:
+    st.session_state.user_credentials = {
+        "admin@relief.ps": {"password": "admin2025", "role": "General Manager", "name": "المدير العام الرئيسي"},
+        "entry@relief.ps": {"password": "entry2025", "role": "Data Entry", "name": "مساعد ميداني افتراضي"}
+    }
 
-tab1, tab2, tab3 = st.tabs(["📊 لوحة المؤشرات الحية", "📥 بوابة معالجة الملفات (Bulk)", "✍️ إدخال حالة فردية"])
+if 'logged_in' not in st.session_state:
+    st.session_state.logged_in = False
+    st.session_state.user_role = None
+    st.session_state.user_email = None
+    st.session_state.user_display_name = None
 
-with tab1:
-    st.subheader("مؤشرات الأداء الرئيسية")
-    db_df = st.session_state.db
-    if db_df.empty:
-        st.info("قاعدة البيانات فارغة حالياً. يرجى إدخال بيانات أو رفع ملفات في التبويبات الأخرى.")
+# واجهة تسجيل الدخول المحدثة
+if not st.session_state.logged_in:
+    st.markdown("<h2 style='text-align: center;'>🔑 تسجيل الدخول | نظام الذكاء الإغاثي الموحد</h2>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center; color: gray;'>يرجى إدخال البريد الإلكتروني وكلمة المرور المسجلة للوصول إلى النظام</p>", unsafe_allow_html=True)
+
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.form("login_form"):
+            email_input = st.text_input("البريد الإلكتروني المخصص لك", placeholder="example@relief.ps").strip().lower()
+            password_input = st.text_input("كلمة المرور", type="password", placeholder="••••••••")
+            login_submit = st.form_submit_button("دخول آمن للنظام")
+
+            if login_submit:
+                if email_input in st.session_state.user_credentials:
+                    stored_data = st.session_state.user_credentials[email_input]
+                    if stored_data["password"] == password_input:
+                        st.session_state.logged_in = True
+                        st.session_state.user_role = stored_data["role"]
+                        st.session_state.user_email = email_input
+                        st.session_state.user_display_name = stored_data.get("name", email_input)
+                        st.success(f"أهلاً بك {st.session_state.user_display_name}!")
+                        st.rerun()
+                    else:
+                        st.error("كلمة المرور المدخلة غير صحيحة! يرجى إعادة المحاولة.")
+                else:
+                    st.error("هذا الحساب غير مسجل حالياً. يرجى مراجعة المدير العام لإنشاء حسابك الخاص.")
+else:
+    # شريط علوي تفاعلي لعرض هوية المستخدم الفردي وصلاحياته وزر تسجيل الخروج
+    col_title, col_user, col_logout = st.columns([5, 3, 2])
+    with col_title:
+        st.title("🇵🇸 نظام الذكاء الإغاثي الموحد")
+    with col_user:
+        role_ar = "مدير عام 👑" if st.session_state.user_role == "General Manager" else "مدخل بيانات ✍️"
+        st.markdown(f"**👤 الحساب:** `{st.session_state.user_display_name}` ({st.session_state.user_email})")
+        st.markdown(f"**🛡️ الصلاحية الحالية:** {role_ar}")
+    with col_logout:
+        st.write("")
+        if st.button("تسجيل الخروج 🚪"):
+            st.session_state.logged_in = False
+            st.session_state.user_role = None
+            st.session_state.user_email = None
+            st.session_state.user_display_name = None
+            st.rerun()
+
+    # تحديد التبويبات المسموحة والتحكم في إتاحة التبويبات الخاصة بالإدارة
+    if st.session_state.user_role == "General Manager":
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "📊 لوحة المؤشرات الحية", 
+            "📥 بوابة معالجة الملفات (Bulk)", 
+            "✍️ إدخال حالة فردية", 
+            "⚙️ واجهة تحكم المدير (المستخدمين)"
+        ])
     else:
-        col1, col2, col3, col4 = st.columns(4)
-        total_families = len(db_df)
-        families_in_tents = len(db_df[db_df['shelter_type'].isin(['خيمة', 'عراء', 'خيمة قماشية'])])
-        vulnerable_bw = len(db_df[db_df['vulnerable_breadwinner'] == True])
-        covered = len(db_df[db_df['days_since_last_aid'].astype(int) <= 30])
-        
-        col1.metric("إجمالي الأسر الفريدة", f"{total_families}")
-        col2.metric("نسبة التواجد بالخيام", f"{(families_in_tents/total_families)*100:.1f}%")
-        col3.metric("نسبة معيل هش", f"{(vulnerable_bw/total_families)*100:.1f}%")
-        col4.metric("معدل التغطية الصافي", f"{(covered/total_families)*100:.1f}%")
-        
-        st.markdown("--- Concepts & Detailed Register")
-        st.dataframe(db_df[['id_number', 'name', 'standardized_phone', 'vulnerability_score', 'category', 'triggers']])
+        st.warning("⚠️ صلاحياتك الحالية (مدخل بيانات) تتيح لك الإرسال والرفع فقط. تم حظر واجهة التحكم والتقارير لحماية خصوصية العائلات.")
+        tab2, tab3 = st.tabs(["📥 بوابة معالجة الملفات (Bulk)", "✍️ إدخال حالة فردية"])
+        tab1, tab4 = None, None
 
-with tab2:
-    st.subheader("رفع كشف مساعدات جماعي")
-    uploaded_file = st.file_uploader("قم برفع ملف Excel أو CSV للكشف الميداني", type=['csv', 'xlsx'])
-    if uploaded_file is not None:
-        try:
-            if uploaded_file.name.endswith('.csv'):
-                df = pd.read_csv(uploaded_file)
+    # 1. لوحة المؤشرات للمدير العام فقط
+    if tab1 is not None:
+        with tab1:
+            st.subheader("📊 مؤشرات الأداء الحية ومراقبة العمليات")
+            db_df = st.session_state.db
+            if db_df.empty:
+                st.info("قاعدة البيانات الموحدة فارغة حالياً. بانتظار بدء عمليات الإدخال أو الرفع لتحليل النتائج.")
             else:
-                df = pd.read_excel(uploaded_file)
+                col1, col2, col3, col4 = st.columns(4)
+                total_families = len(db_df)
+                families_in_tents = len(db_df[db_df['shelter_type'].isin(['خيمة', 'عراء', 'خيمة قماشية'])])
+                vulnerable_bw = len(db_df[db_df['vulnerable_breadwinner'] == True])
+                covered = len(db_df[db_df['days_since_last_aid'].astype(int) <= 30])
+
+                col1.metric("إجمالي الأسر الموحدة", f"{total_families}")
+                col2.metric("نسبة السكن بالخيام", f"{(families_in_tents/total_families)*100:.1f}%")
+                col3.metric("نسبة الأسر ذات المعيل الهش", f"{(vulnerable_bw/total_families)*100:.1f}%")
+                col4.metric("معدل التغطية (أقل من 30 يوماً)", f"{(covered/total_families)*100:.1f}%")
+
+                st.markdown("--- سجل البيانات الشامل مع بيان مدخل كل معاملة")
+                st.dataframe(db_df[['id_number', 'name', 'standardized_phone', 'vulnerability_score', 'category', 'triggers', 'entered_by']])
+
+    # 2. بوابة الرفع الجماعية
+    with tab2:
+        st.subheader("📥 رفع وتحليل الكشوفات الجماعية")
+        uploaded_file = st.file_uploader("قم برفع ملف Excel أو CSV للكشف الميداني مجمعاً", type=['csv', 'xlsx'])
+        if uploaded_file is not None:
+            try:
+                if uploaded_file.name.endswith('.csv'):
+                    df = pd.read_csv(uploaded_file)
+                else:
+                    df = pd.read_excel(uploaded_file)
+
+                st.write("معاينة الأسطر الثلاثة الأولى من الكشف المرفوع:")
+                st.dataframe(df.head(3))
+
+                if st.button("تشغيل محرك الفحص والدمج السحابي"):
+                    accepted = []
+                    rejected = []
+                    for _, row in df.iterrows():
+                        rec = row.to_dict()
+                        if not validate_palestinian_id(rec.get("id_number", "")):
+                            rec["rejection_reason"] = "فشل التحقق الرياضي (Luhn Code Check)"
+                            rejected.append(rec)
+                            continue
+
+                        rec["standardized_phone"] = standardize_phone(rec.get("phone", ""))
+                        score, cat, trig = calculate_vulnerability_score(rec)
+                        rec["vulnerability_score"] = score
+                        rec["category"] = cat
+                        rec["triggers"] = trig
+                        # توثيق اسم الحساب الحالي لمدخل البيانات في حقل التدقيق والرقابة
+                        rec["entered_by"] = f"{st.session_state.user_display_name} ({st.session_state.user_email})"
+                        accepted.append(rec)
+
+                    if accepted:
+                        df_acc = pd.DataFrame(accepted)
+                        st.session_state.db = pd.concat([st.session_state.db, df_acc]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
+                        st.success(f"تم بنجاح دمج وتحديث {len(df_acc)} سجلات وتوثيقها باسمك بشكل رسمي!")
+                    if rejected:
+                        st.warning(f"تم استبعاد وعزل {len(rejected)} سجلات غير مطابقة للشروط.")
+                        st.dataframe(pd.DataFrame(rejected)[['id_number', 'name', 'rejection_reason']])
+            except Exception as e:
+                st.error(f"حدثت مشكلة غير متوقعة أثناء قراءة الملف: {e}")
+
+    # 3. إدخال حالة فردية سريعة
+    with tab3:
+        st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
+        with st.form("household_form"):
+            id_num = st.text_input("رقم الهوية الفلسطينية المكون من 9 خانات")
+            name = st.text_input("اسم رب الأسرة الرباعي")
+            phone = st.text_input("رقم جوال للتواصل")
+            v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن فوق 65 / مصاب أو ذو إعاقة)")
+            c_health = st.checkbox("هل توجد حالات صحية حرجة أو مستعصية بالأسرة؟")
+            f_age = st.checkbox("وجود رضع (أقل من سنتين) أو كبار سن في نفس المسكن")
+            shelter = st.selectbox("تصنيف المأوى والمكان الحالي", ["خيمة", "عراء", "مبنى سليم", "شقة مستأجرة", "مستضاف لدى أقارب", "مركز إيواء"])
+            days_aid = st.number_input("عدد الأيام المنقضية منذ آخر طرد تم استلامه", min_value=0, value=0)
+
+            submit = st.form_submit_button("تسجيل وحساب نقاط الهشاشة")
+            if submit:
+                if not validate_palestinian_id(id_num):
+                    st.error("رقم الهوية غير صالح! يجب إدخال 9 خانات دقيقة ومطابقة لخوارزمية لوران لتوحيد السجلات.")
+                elif not name:
+                    st.error("يرجى كتابة الاسم الرباعي للمستفيد لحفظ السجل.")
+                else:
+                    record = {
+                        'id_number': id_num,
+                        'name': name,
+                        'phone': phone,
+                        'standardized_phone': standardize_phone(phone),
+                        'vulnerable_breadwinner': v_bw,
+                        'critical_health_cases': c_health,
+                        'has_fragile_age_groups': f_age,
+                        'shelter_type': shelter,
+                        'days_since_last_aid': days_aid,
+                        'entered_by': f"{st.session_state.user_display_name} ({st.session_state.user_email})"
+                    }
+                    score, cat, trig = calculate_vulnerability_score(record)
+                    record['vulnerability_score'] = score
+                    record['category'] = cat
+                    record['triggers'] = trig
+
+                    st.session_state.db = pd.concat([st.session_state.db, pd.DataFrame([record])]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
+                    st.success(f"تم حفظ وتصنيف المستفيد بنجاح! الفئة المستحقة المحتسبة تلقائياً: {cat}")
+
+    # 4. واجهة تحكم المدير (المستخدمين والحسابات) - تظهر للمدير فقط
+    if tab4 is not None:
+        with tab4:
+            st.subheader("⚙️ واجهة تحكم المدير العام لإدارة حسابات الموظفين")
+            st.markdown("تمكنك هذه اللوحة الحصرية من إنشاء حسابات خاصة لكل مدخل بيانات أو مندوب ميداني وتعيين كلمة المرور والصلاحية الخاصة به.")
             
-            # توحيد أسماء الأعمدة لتتناسب مع النظام
-            required_cols = ['id_number', 'name', 'phone', 'vulnerable_breadwinner', 'critical_health_cases', 'has_fragile_age_groups', 'shelter_type', 'days_since_last_aid']
-            st.write("معاينة الملف المرفوع:")
-            st.dataframe(df.head(3))
+            col_add, col_list = st.columns([4, 6])
             
-            if st.button("بدء معالجة ودمج الكشف"):
-                accepted = []
-                rejected = []
-                for _, row in df.iterrows():
-                    rec = row.to_dict()
-                    # فحص دقة البيانات
-                    if not validate_palestinian_id(rec.get("id_number", "")):
-                        rec["rejection_reason"] = "رقم هوية غير صالح (Luhn Error)"
-                        rejected.append(rec)
-                        continue
+            with col_add:
+                st.markdown("### ➕ تسجيل حساب مستخدم جديد")
+                with st.form("add_user_form"):
+                    new_name = st.text_input("اسم الموظف / المندوب الثنائي أو الثلاثي")
+                    new_email = st.text_input("البريد الإلكتروني المخصص للدخول", placeholder="user@relief.ps").strip().lower()
+                    new_pass = st.text_input("تعيين كلمة المرور", type="password")
+                    new_role = st.selectbox("الصلاحية", ["Data Entry", "General Manager"])
                     
-                    rec["standardized_phone"] = standardize_phone(rec.get("phone", ""))
-                    score, cat, trig = calculate_vulnerability_score(rec)
-                    rec["vulnerability_score"] = score
-                    rec["category"] = cat
-                    rec["triggers"] = trig
-                    accepted.append(rec)
-                
-                if accepted:
-                    df_acc = pd.DataFrame(accepted)
-                    st.session_state.db = pd.concat([st.session_state.db, df_acc]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
-                    st.success(f"تم بنجاح دمج وتحديث {len(df_acc)} سجلات في قاعدة البيانات الموحدة!")
-                if rejected:
-                    st.warning(f"تم استبعاد {len(rejected)} سجلات لعدم مطابقة الشروط.")
-                    st.dataframe(pd.DataFrame(rejected)[['id_number', 'name', 'rejection_reason']])
-        except Exception as e:
-            st.error(f"حدث خطأ أثناء المعالجة: {e}")
-
-with tab3:
-    st.subheader("إدخال وتحديث مستفيد بشكل فردي")
-    with st.form("household_form"):
-        id_num = st.text_input("رقم الهوية الفلسطينية (9 خانات)")
-        name = st.text_input("اسم رب الأسرة رباعي")
-        phone = st.text_input("رقم الجوال")
-        v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن / مصاب عاجز)")
-        c_health = st.checkbox("وجود حالات صحية حرجة أو إعاقات في الأسرة")
-        f_age = st.checkbox("وجود رضع (أقل من سنتين) أو كبار سن (أعلى من 65)")
-        shelter = st.selectbox("نوع المأوى الحالي", ["خيمة", "عراء", "شقة مستأجرة", "مستضاف لدى أقارب", "مركز إيواء"])
-        days_aid = st.number_input("عدد الأيام منذ آخر مساعدة مستلمة", min_value=0, value=0)
-        
-        submit = st.form_submit_button("حفظ وتحديث السجل")
-        if submit:
-            if not validate_palestinian_id(id_num):
-                st.error("فشل الحفظ: رقم الهوية غير صحيح رياضياً! يرجى التحقق.")
-            elif not name:
-                st.error("فشل الحفظ: يرجى كتابة الاسم.")
-            else:
-                record = {
-                    'id_number': id_num,
-                    'name': name,
-                    'phone': phone,
-                    'standardized_phone': standardize_phone(phone),
-                    'vulnerable_breadwinner': v_bw,
-                    'critical_health_cases': c_health,
-                    'has_fragile_age_groups': f_age,
-                    'shelter_type': shelter,
-                    'days_since_last_aid': days_aid
-                }
-                score, cat, trig = calculate_vulnerability_score(record)
-                record['vulnerability_score'] = score
-                record['category'] = cat
-                record['triggers'] = trig
-                
-                # دمج في قاعدة البيانات
-                st.session_state.db = pd.concat([st.session_state.db, pd.DataFrame([record])]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
-                st.success(f"تم حفظ وتصنيف المستفيد بنجاح! الفئة المستحقة: {cat}")
+                    add_submit = st.form_submit_button("تأكيد وتسجيل الحساب")
+                    if add_submit:
+                        if not new_name or not new_email or not new_pass:
+                            st.error("الرجاء إدخال جميع الحقول لإتمام التسجيل.")
+                        elif new_email in st.session_state.user_credentials:
+                            st.error("هذا البريد الإلكتروني مسجل بالفعل لمستخدم آخر!")
+                        else:
+                            st.session_state.user_credentials[new_email] = {
+                                "password": new_pass,
+                                "role": new_role,
+                                "name": new_name
+                            }
+                            st.success(f"تم بنجاح تسجيل الحساب الجديد لـ {new_name}!")
+                            st.rerun()
+            
+            with col_list:
+                st.markdown("### 📋 قائمة الحسابات النشطة بالنظام")
+                users_data = []
+                for email, info in st.session_state.user_credentials.items():
+                    users_data.append({
+                        "اسم المستخدم": info["name"],
+                        "البريد الإلكتروني": email,
+                        "كلمة المرور": info["password"],
+                        "الدور واللاحية": "مدير عام 👑" if info["role"] == "General Manager" else "مدخل بيانات ✍️"
+                    })
+                st.table(pd.DataFrame(users_data))
