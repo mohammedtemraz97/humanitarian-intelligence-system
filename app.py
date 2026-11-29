@@ -888,7 +888,7 @@ def log_aid_delivery_secure(
         return False, f"❌ تعذر إتمام عملية التسليم: {err}"
 
 
-# دوال تهيئة وتفريغ حقول نموذج الإدخال الفردي
+# دوال تهيئة وتفريغ حقول نموذج الإدخال الفردي (تُنفَّذ قبل رسم أي عنصر واجهة)
 FORM_DEFAULTS = {
     "hh_form_id": "",
     "hh_form_spouse_id": "",
@@ -905,14 +905,17 @@ FORM_DEFAULTS = {
     "hh_form_days_aid": 0,
 }
 
-for k, v in FORM_DEFAULTS.items():
-    if k not in st.session_state:
-        st.session_state[k] = v
-
-
-def reset_household_form_state():
+if st.session_state.get("hh_form_reset_pending", False):
     for k, v in FORM_DEFAULTS.items():
         st.session_state[k] = v
+    st.session_state["hh_form_reset_pending"] = False
+else:
+    for k, v in FORM_DEFAULTS.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+if "hh_form_feedback" not in st.session_state:
+    st.session_state["hh_form_feedback"] = None
 
 
 # تهيئة حالة الجلسة واستعادتها من الكوكي المشفر عند تحديث الصفحة (Refresh)
@@ -1356,6 +1359,16 @@ else:
         else:
             st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
 
+        if st.session_state.get("hh_form_feedback"):
+            fb = st.session_state["hh_form_feedback"]
+            if fb.get("info"):
+                st.info(fb["info"])
+            if fb.get("success"):
+                st.success(fb["success"])
+            if fb.get("caption"):
+                st.caption(fb["caption"])
+            st.session_state["hh_form_feedback"] = None
+
         # أداة الفحص السريع وجلب البيانات للتعديل / فحص النواقص
         with st.container(border=True):
             st.markdown("**🔍 فحص سريع للهوية (للتحقق من وجودها أو جلبها لاستكمال النواقص):**")
@@ -1420,7 +1433,7 @@ else:
                         else:
                             st.success("✅ رقم الهوية سليم وجديد تماماً — يمكنك متابعة التعبئة.")
 
-        # النموذج الرئيسي (مرتبط بـ session_state لدعم التحميل والتفريغ التلقائي)
+        # النموذج الرئيسي
         with st.form("household_form"):
             col_a, col_b = st.columns(2)
             with col_a:
@@ -1452,7 +1465,7 @@ else:
                 clear_btn = st.form_submit_button("تفريغ الحقول 🧹", use_container_width=True)
 
             if clear_btn:
-                reset_household_form_state()
+                st.session_state["hh_form_reset_pending"] = True
                 st.rerun()
 
             if submit:
@@ -1494,24 +1507,28 @@ else:
                     )
 
                     if is_researcher and already_exists:
-                        # استكمال الحقول الفارغة فقط للسجل القديم دون تخريب البيانات المسجلة سابقاً
                         ok, msg = enrich_existing_household_for_researcher(record)
                         if ok:
-                            st.success(msg)
-                            reset_household_form_state()
+                            st.session_state["hh_form_feedback"] = {"success": msg}
+                            st.session_state["hh_form_reset_pending"] = True
+                            st.rerun()
                         else:
                             st.error(msg)
                     else:
                         ok, msg = save_households_records_strict([record], allow_update=not is_researcher)
                         if ok:
-                            if already_exists and not is_researcher:
-                                st.info(f"🔄 تم تحديث السجل السابق للهوية المنتهية بـ `{record['id_last4']}` لمنع التكرار.")
-                            st.success(
-                                f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']})"
+                            info_txt = (
+                                f"🔄 تم تحديث السجل السابق للهوية المنتهية بـ `{record['id_last4']}` لمنع التكرار."
+                                if (already_exists and not is_researcher)
+                                else None
                             )
-                            if record["triggers"]:
-                                st.caption(f"مبررات التصنيف: {record['triggers']}")
-                            reset_household_form_state()
+                            st.session_state["hh_form_feedback"] = {
+                                "info": info_txt,
+                                "success": f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']})",
+                                "caption": f"مبررات التصنيف: {record['triggers']}" if record["triggers"] else None,
+                            }
+                            st.session_state["hh_form_reset_pending"] = True
+                            st.rerun()
                         else:
                             st.error(msg)
 
