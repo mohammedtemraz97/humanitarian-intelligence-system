@@ -1,10 +1,12 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+import extra_streamlit_components as stx
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -61,6 +63,8 @@ ROLE_LABELS = {
 }
 
 PBKDF2_ITERATIONS = 260_000
+SESSION_COOKIE_NAME = "ggs_secure_session_v1"
+SESSION_TTL_HOURS = 8
 
 
 # 1. قراءة المفاتيح السرية والتحقق الصارم من وجودها
@@ -99,6 +103,9 @@ try:
 except Exception as e:
     st.error(f"❌ فشل الاتصال بقاعدة البيانات السحابية: {e}")
     st.stop()
+
+# تهيئة مدير ملفات تعريف الارتباط (Cookies) لحفظ الجلسة المشفرة عند تحديث الصفحة
+cookie_manager = stx.CookieManager(key="ggs_auth_cookie_mgr")
 
 
 # 2. دوال التشفير وتقنيع البيانات (PII Encryption & Masking)
@@ -165,6 +172,32 @@ def log_security_audit(action: str, target_info: str = "") -> None:
         ).execute()
     except Exception:
         pass
+
+
+# دوال تذكرة الجلسة المشفرة (Signed & Encrypted Session Token)
+def create_session_token(email: str, role: str, name: str, ttl_hours: int = SESSION_TTL_HOURS) -> str:
+    payload = {
+        "email": email,
+        "role": role,
+        "name": name,
+        "exp": time.time() + (ttl_hours * 3600),
+    }
+    return FERNET_CIPHER.encrypt(json.dumps(payload).encode("utf-8")).decode("utf-8")
+
+
+def verify_session_token(token: str) -> dict | None:
+    if not token or not isinstance(token, str):
+        return None
+    try:
+        raw = FERNET_CIPHER.decrypt(token.encode("utf-8")).decode("utf-8")
+        data = json.loads(raw)
+        if time.time() > float(data.get("exp", 0)):
+            return None
+        if not data.get("email") or not data.get("role"):
+            return None
+        return data
+    except Exception:
+        return None
 
 
 # 3. دوال تشفير والتحقق من كلمات المرور (PBKDF2-HMAC-SHA256)
@@ -480,7 +513,6 @@ def get_existing_id_hashes(candidate_hashes: list[str]) -> set[str]:
     for start in range(0, len(unique_hashes), 200):
         chunk = unique_hashes[start : start + 200]
         if is_researcher_session:
-            # استدعاء دالة RPC المعزولة التي ترجع البصمات المطابقة فقط دون السماح بـ SELECT على الجدول
             res = supabase.rpc("researcher_check_existing_hashes", {"candidate_hashes": chunk}).execute()
             for h in res.data or []:
                 existing.add(h)
@@ -506,7 +538,6 @@ def save_households_records_strict(records: list[dict], allow_update: bool = Tru
                 return False, "⛔ جميع الهويات المدخلة مسجلة مسبقاً. لا تملك صلاحية تعديل السجلات القائمة."
 
             if is_researcher_session:
-                # الإدراج يتم حصراً عبر دالة RPC التي تحوّل الجلسة إلى دور researcher_role داخل PostgreSQL
                 res = supabase.rpc("researcher_insert_households", {"records": records}).execute()
                 inserted_count = res.data if isinstance(res.data, int) else len(records)
                 return True, f"✅ تم تشفير وحفظ {inserted_count} سجل جديد بنجاح عبر بوابة الإدخال المقيدة."
@@ -740,7 +771,7 @@ def log_aid_delivery_secure(
         return False, f"❌ تعذر إتمام عملية التسليم: {err}"
 
 
-# تهيئة حالة الجلسة
+# تهيئة حالة الجلسة واستعادتها من الكوكي المشفر عند تحديث الصفحة (Refresh)
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.user_role = None
@@ -751,7 +782,23 @@ if "failed_attempts" not in st.session_state:
     st.session_state.failed_attempts = 0
     st.session_state.lockout_until = 0.0
 
+if "manual_logout" not in st.session_state:
+    st.session_state.manual_logout = False
+
 directory_users, cloud_users_err = get_directory_users()
+
+# محاولة استعادة الجلسة تلقائياً من تذكرة الكوكي المشفرة إذا تم تحديث الصفحة
+if not st.session_state.logged_in and not st.session_state.manual_logout:
+    saved_token = cookie_manager.get(SESSION_COOKIE_NAME)
+    session_payload = verify_session_token(saved_token)
+    if session_payload is not None:
+        restored_email = session_payload["email"].strip().lower()
+        if restored_email in directory_users:
+            st.session_state.logged_in = True
+            st.session_state.user_email = restored_email
+            st.session_state.user_role = directory_users[restored_email]["role"]
+            st.session_state.user_display_name = directory_users[restored_email]["name"]
+            st.rerun()
 
 # ==================== واجهة تسجيل الدخول الآمنة ====================
 if not st.session_state.logged_in:
@@ -790,12 +837,28 @@ if not st.session_state.logged_in:
                     ok_auth, user_info = authenticate_user(email_input, password_input)
                     if ok_auth and user_info is not None:
                         st.session_state.failed_attempts = 0
+                        st.session_state.manual_logout = False
                         st.session_state.logged_in = True
                         st.session_state.user_role = user_info["role"]
                         st.session_state.user_email = user_info["email"]
                         st.session_state.user_display_name = user_info["name"]
+
+                        # حفظ تذكرة الجلسة المشفرة في المتصفح لمدة 8 ساعات
+                        token_str = create_session_token(
+                            email=user_info["email"],
+                            role=user_info["role"],
+                            name=user_info["name"],
+                            ttl_hours=SESSION_TTL_HOURS,
+                        )
+                        cookie_manager.set(
+                            SESSION_COOKIE_NAME,
+                            token_str,
+                            expires_at=datetime.now() + timedelta(hours=SESSION_TTL_HOURS),
+                        )
+
                         log_security_audit("LOGIN_SUCCESS", f"تسجيل دخول {user_info['email']}")
                         st.success(f"أهلاً بك {st.session_state.user_display_name}!")
+                        time.sleep(0.4)
                         st.rerun()
                     else:
                         st.session_state.failed_attempts += 1
@@ -827,10 +890,16 @@ else:
     with col_logout:
         st.write("")
         if st.button("تسجيل الخروج 🚪", key="logout_btn"):
+            st.session_state.manual_logout = True
             st.session_state.logged_in = False
             st.session_state.user_role = None
             st.session_state.user_email = None
             st.session_state.user_display_name = None
+            try:
+                cookie_manager.delete(SESSION_COOKIE_NAME)
+            except Exception:
+                pass
+            time.sleep(0.3)
             st.rerun()
 
     # توزيع التبويبات حسب الصلاحيات
