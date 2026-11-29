@@ -2,10 +2,23 @@ import streamlit as st
 import pandas as pd
 import re
 import numpy as np
+from supabase import create_client, Client
 
-st.set_page_config(page_title="نظام الذكاء الإغاثي الموحد", layout="wide", page_icon="🇵🇸")
+st.set_page_config(page_title="نظام الذكاء الإغاثي الموحد (سحابي)", layout="wide", page_icon="🇵🇸")
 
-# 1. دالة التحقق من الهوية (Luhn Algorithm)
+# 1. محاولة الاتصال بـ Supabase سحابياً
+SUPABASE_URL = st.secrets.get("SUPABASE_URL", None)
+SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", None)
+
+supabase_connected = False
+if SUPABASE_URL and SUPABASE_KEY:
+    try:
+        supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        supabase_connected = True
+    except Exception as e:
+        st.sidebar.error(f"❌ خطأ في الاتصال بقاعدة البيانات: {e}")
+
+# 2. دالة التحقق من الهوية (Luhn Algorithm)
 def validate_palestinian_id(identity_number: str) -> bool:
     identity_number = re.sub(r'\D', '', str(identity_number))
     if len(identity_number) != 9:
@@ -20,7 +33,7 @@ def validate_palestinian_id(identity_number: str) -> bool:
         total_sum += product
     return (total_sum % 10 == 0)
 
-# 2. تنظيف وتوحيد أرقام الهواتف
+# 3. تنظيف وتوحيد أرقام الهواتف
 def standardize_phone(phone_str: str) -> str:
     if not phone_str:
         return ""
@@ -33,7 +46,7 @@ def standardize_phone(phone_str: str) -> str:
         return cleaned
     return f"مراجعة ({phone_str})"
 
-# 3. حساب الهشاشة والتصنيف
+# 4. حساب الهشاشة والتصنيف الإغاثي
 def calculate_vulnerability_score(row: dict) -> tuple:
     score = 0
     reasons = []
@@ -63,7 +76,7 @@ def calculate_vulnerability_score(row: dict) -> tuple:
         category = "D (مستقر نسبياً)"
     return score, category, ", ".join(reasons)
 
-# تهيئة قاعدة البيانات المركزية ومستودع الحسابات الافتراضي
+# محاكاة محلية مؤقتة في حال عدم ربط Supabase بعد لتجنب انهيار التطبيق
 if 'db' not in st.session_state:
     st.session_state.db = pd.DataFrame(columns=[
         'id_number', 'name', 'phone', 'standardized_phone',
@@ -72,7 +85,7 @@ if 'db' not in st.session_state:
         'days_since_last_aid', 'vulnerability_score', 'category', 'triggers', 'entered_by'
     ])
 
-# إدارة بيانات المستخدمين وحساباتهم الإضافية ديناميكياً
+# إدارة الحسابات الافتراضية
 if 'user_credentials' not in st.session_state:
     st.session_state.user_credentials = {
         "admin@relief.ps": {"password": "admin2025", "role": "General Manager", "name": "المدير العام الرئيسي"},
@@ -87,8 +100,8 @@ if 'logged_in' not in st.session_state:
 
 # واجهة تسجيل الدخول المحدثة
 if not st.session_state.logged_in:
-    st.markdown("<h2 style='text-align: center;'>🔑 تسجيل الدخول | نظام الذكاء الإغاثي الموحد</h2>", unsafe_allow_html=True)
-    st.markdown("<p style='text-align: center; color: gray;'>يرجى إدخال البريد الإلكتروني وكلمة المرور المسجلة للوصول إلى النظام</p>", unsafe_allow_html=True)
+    st.markdown("<h2 style='text-align: center;'>🔑 تسجيل الدخول | نظام الذكاء الإغاثي الموحد (سحابي)</h2>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center; color: gray;'>يرجى تسجيل الدخول للوصول لقاعدة البيانات المركزية</p>", unsafe_allow_html=True)
 
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
@@ -108,18 +121,18 @@ if not st.session_state.logged_in:
                         st.success(f"أهلاً بك {st.session_state.user_display_name}!")
                         st.rerun()
                     else:
-                        st.error("كلمة المرور المدخلة غير صحيحة! يرجى إعادة المحاولة.")
+                        st.error("كلمة المرور المدخلة غير صحيحة!")
                 else:
-                    st.error("هذا الحساب غير مسجل حالياً. يرجى مراجعة المدير العام لإنشاء حسابك الخاص.")
+                    st.error("الحساب غير مسجل حالياً. يرجى مراجعة المسؤول.")
 else:
-    # شريط علوي تفاعلي لعرض هوية المستخدم الفردي وصلاحياته وزر تسجيل الخروج
+    # شريط علوي تفاعلي
     col_title, col_user, col_logout = st.columns([5, 3, 2])
     with col_title:
-        st.title("🇵🇸 نظام الذكاء الإغاثي الموحد")
+        st.title("🇵🇸 نظام الذكاء الإغاثي الموحد السحابي")
     with col_user:
         role_ar = "مدير عام 👑" if st.session_state.user_role == "General Manager" else "مدخل بيانات ✍️"
         st.markdown(f"**👤 الحساب:** `{st.session_state.user_display_name}` ({st.session_state.user_email})")
-        st.markdown(f"**🛡️ الصلاحية الحالية:** {role_ar}")
+        st.markdown(f"**🛡️ الصلاحية:** {role_ar} | **☁️ حالة السحابة:** {'متصل ✅' if supabase_connected else 'تخزين مؤقت ⚠️'}")
     with col_logout:
         st.write("")
         if st.button("تسجيل الخروج 🚪"):
@@ -129,26 +142,45 @@ else:
             st.session_state.user_display_name = None
             st.rerun()
 
-    # تحديد التبويبات المسموحة والتحكم في إتاحة التبويبات الخاصة بالإدارة
+    # دليل الربط السحابي في حال غيابه
+    if not supabase_connected:
+        st.info("📢 **تنبيه الإطلاق:** النظام يعمل حالياً بنمط التخزين المؤقت المحلي. لربطه بقاعدة بيانات Supabase السحابية لإطلاق الموقع رسمياً، يرجى التوجه لـ **Streamlit Secrets** وإضافة المتغيرين التاليين:
+
+`SUPABASE_URL = "رابط المشروع هنا"`
+
+`SUPABASE_KEY = "مفتاح الآي بي آي هنا"`")
+
+    # تبويبات النظام حسب الصلاحيات
     if st.session_state.user_role == "General Manager":
         tab1, tab2, tab3, tab4 = st.tabs([
-            "📊 لوحة المؤشرات الحية", 
-            "📥 بوابة معالجة الملفات (Bulk)", 
-            "✍️ إدخال حالة فردية", 
-            "⚙️ واجهة تحكم المدير (المستخدمين)"
+            "📊 لوحة المؤشرات الحية",
+            "📥 بوابة معالجة الملفات (Bulk)",
+            "✍️ إدخال حالة فردية",
+            "⚙️ واجهة تحكم المدير"
         ])
-    else:
-        st.warning("⚠️ صلاحياتك الحالية (مدخل بيانات) تتيح لك الإرسال والرفع فقط. تم حظر واجهة التحكم والتقارير لحماية خصوصية العائلات.")
+    else: 
+        st.warning("⚠️ صلاحياتك الحالية تتيح لك الإرسال والرفع الفردي والجماعي فقط لمكافحة التكرار.")
         tab2, tab3 = st.tabs(["📥 بوابة معالجة الملفات (Bulk)", "✍️ إدخال حالة فردية"])
         tab1, tab4 = None, None
 
-    # 1. لوحة المؤشرات للمدير العام فقط
+    # 1. لوحة المؤشرات للمدير العام
     if tab1 is not None:
         with tab1:
-            st.subheader("📊 مؤشرات الأداء الحية ومراقبة العمليات")
-            db_df = st.session_state.db
+            st.subheader("📊 مؤشرات الأداء الحية ومراقبة العمليات (سحابي)")
+            
+            # جلب البيانات من السحابة أو الذاكرة المؤقتة
+            if supabase_connected:
+                try:
+                    res = supabase.table("households").select("*").execute()
+                    db_df = pd.DataFrame(res.data)
+                except Exception as e:
+                    st.error(f"فشل جلب البيانات السحابية: {e}")
+                    db_df = st.session_state.db
+            else:
+                db_df = st.session_state.db
+
             if db_df.empty:
-                st.info("قاعدة البيانات الموحدة فارغة حالياً. بانتظار بدء عمليات الإدخال أو الرفع لتحليل النتائج.")
+                st.info("قاعدة البيانات الموحدة فارغة حالياً. بانتظار بدء العمليات.")
             else:
                 col1, col2, col3, col4 = st.columns(4)
                 total_families = len(db_df)
@@ -162,7 +194,7 @@ else:
                 col4.metric("معدل التغطية (أقل من 30 يوماً)", f"{(covered/total_families)*100:.1f}%")
 
                 st.markdown("--- سجل البيانات الشامل مع بيان مدخل كل معاملة")
-                st.dataframe(db_df[['id_number', 'name', 'standardized_phone', 'vulnerability_score', 'category', 'triggers', 'entered_by']])
+                st.dataframe(db_df)
 
     # 2. بوابة الرفع الجماعية
     with tab2:
@@ -175,7 +207,7 @@ else:
                 else:
                     df = pd.read_excel(uploaded_file)
 
-                st.write("معاينة الأسطر الثلاثة الأولى من الكشف المرفوع:")
+                st.write("معاينة الأسطر الأولى:")
                 st.dataframe(df.head(3))
 
                 if st.button("تشغيل محرك الفحص والدمج السحابي"):
@@ -183,8 +215,10 @@ else:
                     rejected = []
                     for _, row in df.iterrows():
                         rec = row.to_dict()
-                        if not validate_palestinian_id(rec.get("id_number", "")):
-                            rec["rejection_reason"] = "فشل التحقق الرياضي (Luhn Code Check)"
+                        # تحويل القيم لضمان سلامتها
+                        rec["id_number"] = str(rec.get("id_number", "")).strip()
+                        if not validate_palestinian_id(rec["id_number"]):
+                            rec["rejection_reason"] = "فشل التحقق الرياضي من الهوية (Luhn Algorithm)"
                             rejected.append(rec)
                             continue
 
@@ -193,34 +227,44 @@ else:
                         rec["vulnerability_score"] = score
                         rec["category"] = cat
                         rec["triggers"] = trig
-                        # توثيق اسم الحساب الحالي لمدخل البيانات في حقل التدقيق والرقابة
                         rec["entered_by"] = f"{st.session_state.user_display_name} ({st.session_state.user_email})"
                         accepted.append(rec)
 
                     if accepted:
                         df_acc = pd.DataFrame(accepted)
-                        st.session_state.db = pd.concat([st.session_state.db, df_acc]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
-                        st.success(f"تم بنجاح دمج وتحديث {len(df_acc)} سجلات وتوثيقها باسمك بشكل رسمي!")
+                        # رفع وحفظ سحابياً في Supabase
+                        if supabase_connected:
+                            try:
+                                for r in accepted:
+                                    # تنفيذ الـ Upsert
+                                    supabase.table("households").upsert(r).execute()
+                                st.success(f"✅ تم بنجاح دمج وتأمين {len(accepted)} سجل في قاعدة البيانات السحابية (Supabase)!")
+                            except Exception as db_err:
+                                st.error(f"حدثت مشكلة برمجية أثناء الرفع للسحابة: {db_err}")
+                        else:
+                            st.session_state.db = pd.concat([st.session_state.db, df_acc]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
+                            st.success(f"تم الحفظ محلياً في ذاكرة النظام بانتظار تفعيل السحابة.")
+
                     if rejected:
-                        st.warning(f"تم استبعاد وعزل {len(rejected)} سجلات غير مطابقة للشروط.")
+                        st.warning(f"⚠️ تم استبعاد {len(rejected)} سجل لخلل في دقة البيانات.")
                         st.dataframe(pd.DataFrame(rejected)[['id_number', 'name', 'rejection_reason']])
             except Exception as e:
-                st.error(f"حدثت مشكلة غير متوقعة أثناء قراءة الملف: {e}")
+                st.error(f"مشكلة في معالجة الملف: {e}")
 
     # 3. إدخال حالة فردية سريعة
     with tab3:
-        st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
+        st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي سحابياً")
         with st.form("household_form"):
             id_num = st.text_input("رقم الهوية الفلسطينية المكون من 9 خانات")
             name = st.text_input("اسم رب الأسرة الرباعي")
             phone = st.text_input("رقم جوال للتواصل")
-            v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن فوق 65 / مصاب أو ذو إعاقة)")
-            c_health = st.checkbox("هل توجد حالات صحية حرجة أو مستعصية بالأسرة؟")
-            f_age = st.checkbox("وجود رضع (أقل من سنتين) أو كبار سن في نفس المسكن")
-            shelter = st.selectbox("تصنيف المأوى والمكان الحالي", ["خيمة", "عراء", "مبنى سليم", "شقة مستأجرة", "مستضاف لدى أقارب", "مركز إيواء"])
-            days_aid = st.number_input("عدد الأيام المنقضية منذ آخر طرد تم استلامه", min_value=0, value=0)
+            v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن / مصاب)")
+            c_health = st.checkbox("هل توجد حالات صحية حرجة بالأسرة؟")
+            f_age = st.checkbox("وجود رضع أو كبار سن في نفس المسكن")
+            shelter = st.selectbox("تصنيف المأوى", ["خيمة", "عراء", "مبنى سليم", "شقة مستأجرة", "مستضاف لدى أقارب", "مركز إيواء"])
+            days_aid = st.number_input("الأيام المنقضية منذ آخر مساعدة", min_value=0, value=0)
 
-            submit = st.form_submit_button("تسجيل وحساب نقاط الهشاشة")
+            submit = st.form_submit_button("حفظ السجل السحابي وتصنيف الهشاشة")
             if submit:
                 if not validate_palestinian_id(id_num):
                     st.error("رقم الهوية غير صالح! يجب إدخال 9 خانات دقيقة ومطابقة لخوارزمية لوران لتوحيد السجلات.")
@@ -228,7 +272,7 @@ else:
                     st.error("يرجى كتابة الاسم الرباعي للمستفيد لحفظ السجل.")
                 else:
                     record = {
-                        'id_number': id_num,
+                        'id_number': str(id_num).strip(),
                         'name': name,
                         'phone': phone,
                         'standardized_phone': standardize_phone(phone),
@@ -244,31 +288,36 @@ else:
                     record['category'] = cat
                     record['triggers'] = trig
 
-                    st.session_state.db = pd.concat([st.session_state.db, pd.DataFrame([record])]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
-                    st.success(f"تم حفظ وتصنيف المستفيد بنجاح! الفئة المستحقة المحتسبة تلقائياً: {cat}")
+                    if supabase_connected:
+                        try:
+                            supabase.table("households").upsert(record).execute()
+                            st.success(f"✅ تم حفظ المستفيد في قاعدة البيانات السحابية وتصنيفه تلقائياً: {cat}")
+                        except Exception as db_err:
+                            st.error(f"فشل في الحفظ السحابي: {db_err}")
+                    else:
+                        st.session_state.db = pd.concat([st.session_state.db, pd.DataFrame([record])]).drop_duplicates(subset=['id_number'], keep='last').reset_index(drop=True)
+                        st.success(f"تم حفظ المستفيد محلياً بنجاح! الفئة المستحقة: {cat}")
 
-    # 4. واجهة تحكم المدير (المستخدمين والحسابات) - تظهر للمدير فقط
+    # 4. واجهة تحكم المدير (إدارة المستخدمين)
     if tab4 is not None:
         with tab4:
             st.subheader("⚙️ واجهة تحكم المدير العام لإدارة حسابات الموظفين")
-            st.markdown("تمكنك هذه اللوحة الحصرية من إنشاء حسابات خاصة لكل مدخل بيانات أو مندوب ميداني وتعيين كلمة المرور والصلاحية الخاصة به.")
-            
             col_add, col_list = st.columns([4, 6])
-            
+
             with col_add:
                 st.markdown("### ➕ تسجيل حساب مستخدم جديد")
                 with st.form("add_user_form"):
-                    new_name = st.text_input("اسم الموظف / المندوب الثنائي أو الثلاثي")
+                    new_name = st.text_input("اسم الموظف / المندوب")
                     new_email = st.text_input("البريد الإلكتروني المخصص للدخول", placeholder="user@relief.ps").strip().lower()
                     new_pass = st.text_input("تعيين كلمة المرور", type="password")
                     new_role = st.selectbox("الصلاحية", ["Data Entry", "General Manager"])
-                    
+
                     add_submit = st.form_submit_button("تأكيد وتسجيل الحساب")
                     if add_submit:
                         if not new_name or not new_email or not new_pass:
-                            st.error("الرجاء إدخال جميع الحقول لإتمام التسجيل.")
+                            st.error("الرجاء إدخال جميع الحقول.")
                         elif new_email in st.session_state.user_credentials:
-                            st.error("هذا البريد الإلكتروني مسجل بالفعل لمستخدم آخر!")
+                            st.error("هذا البريد الإلكتروني مسجل بالفعل!")
                         else:
                             st.session_state.user_credentials[new_email] = {
                                 "password": new_pass,
@@ -277,7 +326,7 @@ else:
                             }
                             st.success(f"تم بنجاح تسجيل الحساب الجديد لـ {new_name}!")
                             st.rerun()
-            
+
             with col_list:
                 st.markdown("### 📋 قائمة الحسابات النشطة بالنظام")
                 users_data = []
