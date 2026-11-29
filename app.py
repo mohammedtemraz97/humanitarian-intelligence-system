@@ -62,6 +62,15 @@ ROLE_LABELS = {
     "Data Entry": "باحث ميداني / مدخل بيانات ✍️",
 }
 
+GOVERNORATES_LIST = [
+    "محافظة خانيونس",
+    "المحافظة الوسطى (دير البلح / النصيرات / البريج / المغازي / الزوايدة)",
+    "محافظة غزة",
+    "محافظة شمال غزة",
+    "محافظة رفح",
+    "غير محدد",
+]
+
 PBKDF2_ITERATIONS = 260_000
 SESSION_COOKIE_NAME = "ggs_secure_session_v1"
 SESSION_TTL_HOURS = 8
@@ -242,14 +251,14 @@ def parse_bool(value) -> bool:
     return text in {"true", "1", "yes", "y", "نعم", "صح", "صحيح", "موجود"}
 
 
-def safe_int(value, default: int = 0) -> int:
+def safe_int(value, default: int = 0, min_val: int = 0) -> int:
     if value is None or pd.isna(value):
         return default
     try:
         text = clean_numeric_string(value)
         if text == "":
             return default
-        return max(0, int(float(text)))
+        return max(min_val, int(float(text)))
     except Exception:
         return default
 
@@ -323,9 +332,14 @@ def calculate_vulnerability_score(row: dict) -> tuple:
 
 def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
     id_cleaned = re.sub(r"\D", "", clean_numeric_string(raw.get("id_number", "")))
+    spouse_cleaned = re.sub(r"\D", "", clean_numeric_string(raw.get("spouse_id", "")))
     name_clean = clean_numeric_string(raw.get("name", ""))
     phone_std = standardize_phone(raw.get("phone", ""))
+    alt_phone_std = standardize_phone(raw.get("alt_phone", ""))
     shelter_clean = clean_numeric_string(raw.get("shelter_type", "")) or "غير محدد"
+    gov_clean = clean_numeric_string(raw.get("governorate", "")) or "غير محدد"
+    area_clean = clean_numeric_string(raw.get("area_camp", ""))
+    family_sz = safe_int(raw.get("family_size", 1), default=1, min_val=1)
 
     v_bw = parse_bool(raw.get("vulnerable_breadwinner", False))
     c_health = parse_bool(raw.get("critical_health_cases", False))
@@ -348,14 +362,24 @@ def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
         }
     )
 
+    has_valid_spouse = bool(spouse_cleaned and validate_palestinian_id(spouse_cleaned) and spouse_cleaned != id_cleaned)
+
     return {
         "id_hash": hash_id_for_lookup(id_cleaned),
         "id_last4": id_cleaned[-4:],
         "encrypted_id": encrypt_pii(id_cleaned),
+        "spouse_id_hash": hash_id_for_lookup(spouse_cleaned) if has_valid_spouse else None,
+        "spouse_id_last4": spouse_cleaned[-4:] if has_valid_spouse else None,
+        "encrypted_spouse_id": encrypt_pii(spouse_cleaned) if has_valid_spouse else "",
         "encrypted_name": encrypt_pii(name_clean),
         "masked_name": mask_full_name(name_clean),
         "encrypted_phone": encrypt_pii(phone_std),
         "masked_phone": mask_phone_number(phone_std),
+        "encrypted_alt_phone": encrypt_pii(alt_phone_std),
+        "masked_alt_phone": mask_phone_number(alt_phone_std),
+        "family_size": int(family_sz),
+        "governorate": gov_clean,
+        "area_camp": area_clean,
         "vulnerable_breadwinner": v_bw,
         "critical_health_cases": c_health,
         "has_fragile_age_groups": f_age,
@@ -503,23 +527,34 @@ def mask_manager_references(df: pd.DataFrame, col_name: str, gm_emails: set[str]
 
 # 6. طبقة التعامل السحابي الصارم والمشفر مع البيانات (مع عزل RPC للباحث الميداني)
 def get_existing_id_hashes(candidate_hashes: list[str]) -> set[str]:
-    """يفحص وجود البصمات. عند جلسة الباحث الميداني يستخدم دالة RPC المعزولة دون قراءة الجدول."""
-    if not candidate_hashes:
+    """يفحص وجود بصمات الهويات (سواء كرب أسرة أو زوج/زوجة). للباحث الميداني يعمل عبر RPC معزولة."""
+    clean_candidates = [h for h in set(candidate_hashes) if h]
+    if not clean_candidates:
         return set()
-    unique_hashes = list(set(candidate_hashes))
     existing = set()
     is_researcher_session = st.session_state.get("user_role") == "Data Entry"
 
-    for start in range(0, len(unique_hashes), 200):
-        chunk = unique_hashes[start : start + 200]
+    for start in range(0, len(clean_candidates), 200):
+        chunk = clean_candidates[start : start + 200]
         if is_researcher_session:
             res = supabase.rpc("researcher_check_existing_hashes", {"candidate_hashes": chunk}).execute()
-            for h in res.data or []:
-                existing.add(h)
+            for item in res.data or []:
+                if isinstance(item, dict):
+                    existing.update(item.values())
+                elif item:
+                    existing.add(item)
         else:
-            res = supabase.table("households").select("id_hash").in_("id_hash", chunk).execute()
-            for row in res.data or []:
-                existing.add(row["id_hash"])
+            res1 = supabase.table("households").select("id_hash").in_("id_hash", chunk).execute()
+            for row in res1.data or []:
+                if row.get("id_hash"):
+                    existing.add(row["id_hash"])
+            try:
+                res2 = supabase.table("households").select("spouse_id_hash").in_("spouse_id_hash", chunk).execute()
+                for row in res2.data or []:
+                    if row.get("spouse_id_hash"):
+                        existing.add(row["spouse_id_hash"])
+            except Exception:
+                pass
     return existing
 
 
@@ -532,10 +567,21 @@ def save_households_records_strict(records: list[dict], allow_update: bool = Tru
 
     try:
         if is_researcher_session or not allow_update:
-            existing_hashes = get_existing_id_hashes([r["id_hash"] for r in records])
-            records = [r for r in records if r["id_hash"] not in existing_hashes]
+            all_candidate_hashes = []
+            for r in records:
+                all_candidate_hashes.append(r["id_hash"])
+                if r.get("spouse_id_hash"):
+                    all_candidate_hashes.append(r["spouse_id_hash"])
+
+            existing_hashes = get_existing_id_hashes(all_candidate_hashes)
+            records = [
+                r
+                for r in records
+                if (r["id_hash"] not in existing_hashes)
+                and (not r.get("spouse_id_hash") or r["spouse_id_hash"] not in existing_hashes)
+            ]
             if not records:
-                return False, "⛔ جميع الهويات المدخلة مسجلة مسبقاً. لا تملك صلاحية تعديل السجلات القائمة."
+                return False, "⛔ جميع الهويات المدخلة (أو هويات الأزواج المرتبطة) مسجلة مسبقاً. لا تملك صلاحية تعديل السجلات القائمة."
 
             if is_researcher_session:
                 res = supabase.rpc("researcher_insert_households", {"records": records}).execute()
@@ -567,9 +613,9 @@ def fetch_households_secure(reveal_pii: bool = False) -> pd.DataFrame:
         log_security_audit("DECRYPT_HOUSEHOLDS_VIEW", "كشف البيانات الشخصية في لوحة المؤشرات")
     else:
         select_cols = (
-            "id_hash, id_last4, masked_name, masked_phone, vulnerable_breadwinner, "
-            "critical_health_cases, has_fragile_age_groups, shelter_type, last_aid_date, "
-            "vulnerability_score, category, triggers, entered_by"
+            "id_hash, id_last4, spouse_id_hash, spouse_id_last4, masked_name, masked_phone, masked_alt_phone, "
+            "family_size, governorate, area_camp, vulnerable_breadwinner, critical_health_cases, "
+            "has_fragile_age_groups, shelter_type, last_aid_date, vulnerability_score, category, triggers, entered_by"
         )
 
     all_rows = []
@@ -605,14 +651,36 @@ def fetch_households_secure(reveal_pii: bool = False) -> pd.DataFrame:
         .astype(int)
     )
 
+    if "family_size" not in df.columns:
+        df["family_size"] = 1
+    df["family_size"] = df["family_size"].fillna(1).astype(int)
+
+    if "governorate" not in df.columns:
+        df["governorate"] = "غير محدد"
+    df["governorate"] = df["governorate"].fillna("غير محدد")
+
+    if "area_camp" not in df.columns:
+        df["area_camp"] = ""
+    df["area_camp"] = df["area_camp"].fillna("")
+
     if can_decrypt:
         df["id_number"] = df["encrypted_id"].apply(decrypt_pii)
+        df["spouse_id_number"] = df.get("encrypted_spouse_id", pd.Series([""] * len(df))).apply(
+            lambda x: decrypt_pii(x) if x else "—"
+        )
         df["name"] = df["encrypted_name"].apply(decrypt_pii)
         df["standardized_phone"] = df["encrypted_phone"].apply(decrypt_pii)
+        df["alt_phone"] = df.get("encrypted_alt_phone", pd.Series([""] * len(df))).apply(
+            lambda x: decrypt_pii(x) if x else "—"
+        )
     else:
         df["id_number"] = "*****" + df["id_last4"].astype(str)
+        df["spouse_id_number"] = df.get("spouse_id_last4", pd.Series([None] * len(df))).apply(
+            lambda x: f"*****{x}" if pd.notna(x) and str(x).strip() else "—"
+        )
         df["name"] = df["masked_name"]
         df["standardized_phone"] = df["masked_phone"]
+        df["alt_phone"] = df.get("masked_alt_phone", pd.Series(["—"] * len(df))).fillna("—")
 
     return df
 
@@ -629,13 +697,16 @@ def find_household_by_id_secure(id_number: str, reveal_pii: bool = False) -> dic
     select_cols = (
         "*"
         if can_decrypt
-        else "id_hash, id_last4, masked_name, masked_phone, vulnerable_breadwinner, critical_health_cases, has_fragile_age_groups, shelter_type, last_aid_date, vulnerability_score, category, triggers"
+        else "id_hash, id_last4, spouse_id_last4, masked_name, masked_phone, masked_alt_phone, family_size, governorate, area_camp, vulnerable_breadwinner, critical_health_cases, has_fragile_age_groups, shelter_type, last_aid_date, vulnerability_score, category, triggers"
     )
 
     try:
         res = supabase.table("households").select(select_cols).eq("id_hash", id_h).execute()
         if not res.data:
+            res = supabase.table("households").select(select_cols).eq("spouse_id_hash", id_h).execute()
+        if not res.data:
             return None
+
         row = res.data[0]
         today_ts = pd.Timestamp.today().normalize()
         last_dt = pd.to_datetime(row.get("last_aid_date"), errors="coerce")
@@ -644,9 +715,11 @@ def find_household_by_id_secure(id_number: str, reveal_pii: bool = False) -> dic
         if can_decrypt:
             row["display_name"] = decrypt_pii(row.get("encrypted_name", ""))
             row["display_phone"] = decrypt_pii(row.get("encrypted_phone", ""))
+            row["display_alt_phone"] = decrypt_pii(row.get("encrypted_alt_phone", "")) or "—"
         else:
             row["display_name"] = row.get("masked_name", "—")
             row["display_phone"] = row.get("masked_phone", "—")
+            row["display_alt_phone"] = row.get("masked_alt_phone", "—")
         return row
     except Exception as err:
         st.error(f"❌ خطأ في البحث السحابي: {err}")
@@ -729,12 +802,15 @@ def log_aid_delivery_secure(
     try:
         res = supabase.table("households").select("*").eq("id_hash", id_h).execute()
         if not res.data:
+            res = supabase.table("households").select("*").eq("spouse_id_hash", id_h).execute()
+        if not res.data:
             return False, "❌ المستفيد غير موجود في قاعدة البيانات."
         hh = res.data[0]
+        primary_id_hash = hh["id_hash"]
 
         delivery_record = {
             "delivery_id": f"AID-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}-{hh['id_last4']}",
-            "id_hash": id_h,
+            "id_hash": primary_id_hash,
             "id_last4": hh["id_last4"],
             "masked_name": hh["masked_name"],
             "aid_type": aid_type,
@@ -764,7 +840,7 @@ def log_aid_delivery_secure(
                 "triggers": new_trig,
                 "updated_at": datetime.utcnow().isoformat(),
             }
-        ).eq("id_hash", id_h).execute()
+        ).eq("id_hash", primary_id_hash).execute()
 
         return True, f"✅ تم توثيق التسليم سحابياً وتحديث تصنيف الأسرة إلى: {new_cat}."
     except Exception as err:
@@ -843,7 +919,6 @@ if not st.session_state.logged_in:
                         st.session_state.user_email = user_info["email"]
                         st.session_state.user_display_name = user_info["name"]
 
-                        # حفظ تذكرة الجلسة المشفرة في المتصفح لمدة 8 ساعات
                         token_str = create_session_token(
                             email=user_info["email"],
                             role=user_info["role"],
@@ -960,35 +1035,38 @@ else:
                 st.info("قاعدة البيانات الموحدة فارغة حالياً. ابدأ بإدخال الحالات الفردية أو رفع كشف جماعي.")
             else:
                 total_families = len(db_df)
+                total_individuals = int(db_df["family_size"].sum())
                 families_in_tents = len(db_df[db_df["shelter_type"].isin(["خيمة", "عراء", "خيمة قماشية"])])
-                vulnerable_bw = len(db_df[db_df["vulnerable_breadwinner"].apply(parse_bool)])
                 covered = len(db_df[db_df["days_since_last_aid"] <= 30])
                 critical_a = len(db_df[db_df["category"].astype(str).str.startswith("A")])
 
                 col1, col2, col3, col4, col5 = st.columns(5)
                 col1.metric("إجمالي الأسر الموحدة", f"{total_families}")
-                col2.metric("فئة الخطر الحرج (A)", f"{critical_a}")
-                col3.metric("نسبة السكن بالخيام/العراء", f"{(families_in_tents / total_families) * 100:.1f}%")
-                col4.metric("نسبة المعيل الهش", f"{(vulnerable_bw / total_families) * 100:.1f}%")
+                col2.metric("إجمالي الأفراد المستفيدين", f"{total_individuals}")
+                col3.metric("فئة الخطر الحرج (A)", f"{critical_a}")
+                col4.metric("نسبة السكن بالخيام/العراء", f"{(families_in_tents / total_families) * 100:.1f}%")
                 col5.metric("معدل التغطية (≤ 30 يوماً)", f"{(covered / total_families) * 100:.1f}%")
 
                 st.markdown("---")
                 st.markdown("### 🔍 تصفية السجل الموحد")
 
-                f_col1, f_col2, f_col3 = st.columns(3)
+                f_col1, f_col2, f_col3, f_col4 = st.columns(4)
                 with f_col1:
                     if is_manager and reveal_pii_dash:
                         search_query = st.text_input("بحث برقم الهوية أو الاسم", key="dash_search").strip()
                     else:
                         search_query = st.text_input(
-                            "بحث برقم الهوية الكامل (9 خانات فقط)",
+                            "بحث برقم الهوية الكامل (9 خانات)",
                             max_chars=9,
                             key="dash_search_hash",
                         ).strip()
                 with f_col2:
+                    govs_list = ["الكل"] + sorted(db_df["governorate"].dropna().astype(str).unique().tolist())
+                    selected_gov = st.selectbox("تصفية حسب المحافظة", govs_list, key="dash_gov")
+                with f_col3:
                     categories_list = ["الكل"] + sorted(db_df["category"].dropna().astype(str).unique().tolist())
                     selected_cat = st.selectbox("تصفية حسب تصنيف الهشاشة", categories_list, key="dash_cat")
-                with f_col3:
+                with f_col4:
                     shelters_list = ["الكل"] + sorted(db_df["shelter_type"].dropna().astype(str).unique().tolist())
                     selected_shelter = st.selectbox("تصفية حسب المأوى", shelters_list, key="dash_shelter")
 
@@ -997,17 +1075,23 @@ else:
                     if is_manager and reveal_pii_dash:
                         filtered_df = filtered_df[
                             filtered_df["id_number"].astype(str).str.contains(search_query, na=False)
+                            | filtered_df["spouse_id_number"].astype(str).str.contains(search_query, na=False)
                             | filtered_df["name"].astype(str).str.contains(search_query, case=False, na=False)
                         ]
                     else:
                         cleaned_sq = re.sub(r"\D", "", search_query)
                         if len(cleaned_sq) == 9:
                             target_hash = hash_id_for_lookup(cleaned_sq)
-                            filtered_df = filtered_df[filtered_df["id_hash"] == target_hash]
+                            filtered_df = filtered_df[
+                                (filtered_df["id_hash"] == target_hash)
+                                | (filtered_df["spouse_id_hash"] == target_hash)
+                            ]
                         else:
                             st.warning("⚠️ للبحث عن حالة، أدخل رقم الهوية الكامل المكون من 9 خانات.")
                             filtered_df = filtered_df.iloc[0:0]
 
+                if selected_gov != "الكل":
+                    filtered_df = filtered_df[filtered_df["governorate"].astype(str) == selected_gov]
                 if selected_cat != "الكل":
                     filtered_df = filtered_df[filtered_df["category"].astype(str) == selected_cat]
                 if selected_shelter != "الكل":
@@ -1015,11 +1099,13 @@ else:
 
                 view_cols = [
                     "id_number",
+                    "spouse_id_number",
                     "name",
+                    "family_size",
+                    "governorate",
+                    "area_camp",
                     "standardized_phone",
-                    "vulnerable_breadwinner",
-                    "critical_health_cases",
-                    "has_fragile_age_groups",
+                    "alt_phone",
                     "shelter_type",
                     "days_since_last_aid",
                     "vulnerability_score",
@@ -1054,8 +1140,13 @@ else:
             [
                 {
                     "id_number": "400000001",
+                    "spouse_id": "400000019",
                     "name": "أحمد محمد علي محمود",
+                    "family_size": 6,
+                    "governorate": "محافظة خانيونس",
+                    "area_camp": "المواصي - مخيم الأمل",
                     "phone": "0599123456",
+                    "alt_phone": "0569123456",
                     "vulnerable_breadwinner": True,
                     "critical_health_cases": False,
                     "has_fragile_age_groups": True,
@@ -1080,9 +1171,9 @@ else:
         if uploaded_file is not None:
             try:
                 if uploaded_file.name.lower().endswith(".csv"):
-                    df = pd.read_csv(uploaded_file, dtype={"id_number": str, "phone": str})
+                    df = pd.read_csv(uploaded_file, dtype={"id_number": str, "spouse_id": str, "phone": str, "alt_phone": str})
                 else:
-                    df = pd.read_excel(uploaded_file, dtype={"id_number": str, "phone": str})
+                    df = pd.read_excel(uploaded_file, dtype={"id_number": str, "spouse_id": str, "phone": str, "alt_phone": str})
 
                 st.write(f"تمت قراءة **{len(df)}** سجل. معاينة الأسطر الأولى:")
                 st.dataframe(df.head(5), use_container_width=True)
@@ -1099,6 +1190,7 @@ else:
                         for _, row in df.iterrows():
                             rec = row.to_dict()
                             raw_id = clean_numeric_string(rec.get("id_number", ""))
+                            raw_spouse = clean_numeric_string(rec.get("spouse_id", ""))
                             raw_name = clean_numeric_string(rec.get("name", ""))
 
                             if not validate_palestinian_id(raw_id):
@@ -1107,6 +1199,16 @@ else:
                                         "id_number": raw_id,
                                         "name": raw_name,
                                         "rejection_reason": "فشل التحقق الرياضي من الهوية (Luhn Algorithm)",
+                                    }
+                                )
+                                continue
+
+                            if raw_spouse and not validate_palestinian_id(raw_spouse):
+                                rejected.append(
+                                    {
+                                        "id_number": raw_id,
+                                        "name": raw_name,
+                                        "rejection_reason": f"رقم هوية الزوج/الزوجة ({raw_spouse}) غير صالح رياضياً",
                                     }
                                 )
                                 continue
@@ -1131,15 +1233,23 @@ else:
                             dedup_records = dedup_df.to_dict(orient="records")
 
                             if is_researcher:
-                                existing_hashes = get_existing_id_hashes([r["id_hash"] for r in dedup_records])
+                                check_hashes = []
+                                for r in dedup_records:
+                                    check_hashes.append(r["id_hash"])
+                                    if r.get("spouse_id_hash"):
+                                        check_hashes.append(r["spouse_id_hash"])
+                                existing_hashes = get_existing_id_hashes(check_hashes)
+
                                 new_only = []
                                 for r in dedup_records:
-                                    if r["id_hash"] in existing_hashes:
+                                    if r["id_hash"] in existing_hashes or (
+                                        r.get("spouse_id_hash") and r["spouse_id_hash"] in existing_hashes
+                                    ):
                                         rejected.append(
                                             {
                                                 "id_number": r["_plain_id"],
                                                 "name": r["_plain_name"],
-                                                "rejection_reason": "الهوية مسجلة مسبقاً (لا تملك صلاحية تعديل السجلات القائمة)",
+                                                "rejection_reason": "الهوية أو هوية الزوج/الزوجة مسجلة مسبقاً بالنظام",
                                             }
                                         )
                                     else:
@@ -1171,50 +1281,104 @@ else:
             except Exception as e:
                 st.error(f"❌ مشكلة في معالجة الملف: {e}")
 
-    # 3. إدخال حالة فردية سريعة
+    # 3. إدخال حالة فردية سريعة (مع فحص الهوية الفوري + تفريغ تلقائي بعد الحفظ)
     with tab3:
         if is_researcher:
             st.subheader("✍️ تسجيل حالة أسرة جديدة (إضافة مشفرة فقط)")
         else:
             st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
 
-        with st.form("household_form"):
+        # أداة التحقق الفوري من الهوية قبل تعبئة النموذج لتوفير وقت الباحث الميداني
+        with st.container(border=True):
+            st.markdown("**🔍 فحص سريع للهوية قبل الإدخال (اختياري):**")
+            chk_col1, chk_col2 = st.columns([3, 1])
+            with chk_col1:
+                quick_id = st.text_input(
+                    "أدخل رقم الهوية (9 خانات) للتحقق الفوري من صحتها وعدم تكرارها",
+                    max_chars=9,
+                    key="quick_id_verify_input",
+                    label_visibility="collapsed",
+                    placeholder="أدخل 9 أرقام للفحص السريع...",
+                )
+            with chk_col2:
+                quick_check_btn = st.button("فحص فوري 🔎", key="quick_id_verify_btn", use_container_width=True)
+
+            cleaned_quick = re.sub(r"\D", "", quick_id.strip())
+            if cleaned_quick and (len(cleaned_quick) == 9 or quick_check_btn):
+                if not validate_palestinian_id(cleaned_quick):
+                    st.error("❌ رقم الهوية غير صالح رياضياً (يرجى مراجعة الأرقام المدخلة).")
+                else:
+                    exists_quick = bool(get_existing_id_hashes([hash_id_for_lookup(cleaned_quick)]))
+                    if exists_quick:
+                        if is_researcher:
+                            st.error("⛔ هذه الهوية مسجلة مسبقاً في النظام! لا يمكن إضافتها مرة أخرى.")
+                        else:
+                            st.warning("⚠️ هذه الهوية مسجلة مسبقاً؛ إدخالها أدناه سيقوم بتحديث بيانات الأسرة.")
+                    else:
+                        st.success("✅ رقم الهوية سليم وجديد تماماً — يمكنك متابعة التعبئة.")
+
+        # النموذج الرئيسي مع تفريغ الحقول تلقائياً بعد الحفظ الناجح (clear_on_submit=True)
+        with st.form("household_form", clear_on_submit=True):
             col_a, col_b = st.columns(2)
             with col_a:
-                id_num = st.text_input("رقم الهوية الفلسطينية (9 خانات)", max_chars=9)
-                name = st.text_input("اسم رب الأسرة الرباعي")
-                phone = st.text_input("رقم جوال للتواصل (مثال: 0599123456)")
+                id_num = st.text_input("رقم الهوية الفلسطينية لرب الأسرة (9 خانات) *", max_chars=9)
+                spouse_id_num = st.text_input(
+                    "رقم هوية الزوج / الزوجة (اختياري - لمنع الازدواجية)",
+                    max_chars=9,
+                    placeholder="9 خانات إن وُجد",
+                )
+                name = st.text_input("اسم رب الأسرة الرباعي *")
+                family_size = st.number_input("عدد أفراد الأسرة الفعلي *", min_value=1, max_value=30, value=5)
+                governorate = st.selectbox("المحافظة *", GOVERNORATES_LIST)
+                area_camp = st.text_input("المنطقة / الحي / اسم المخيم", placeholder="مثال: المواصي - مخيم النور")
+
+            with col_b:
+                phone = st.text_input("رقم الجوال الأساسي للتواصل (مثال: 0599123456)")
+                alt_phone = st.text_input("رقم جوال بديل / واتساب (اختياري)", placeholder="0569123456")
                 shelter = st.selectbox(
                     "تصنيف المأوى",
                     ["خيمة", "عراء", "خيمة قماشية", "مبنى سليم", "شقة مستأجرة", "مستضاف لدى أقارب", "مركز إيواء"],
                 )
-            with col_b:
                 v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن / مصاب)")
                 c_health = st.checkbox("هل توجد حالات صحية حرجة أو إعاقات بالأسرة؟")
                 f_age = st.checkbox("وجود رضع أو كبار سن في نفس المسكن")
                 days_aid = st.number_input("الأيام المنقضية منذ آخر مساعدة", min_value=0, max_value=3650, value=0)
 
-            submit = st.form_submit_button("🔐 تشفير وحفظ السجل وتصنيف الهشاشة")
+            submit = st.form_submit_button("🔐 تشفير وحفظ السجل وتصنيف الهشاشة", use_container_width=True)
             if submit:
-                if not validate_palestinian_id(id_num):
-                    st.error("❌ رقم الهوية غير صالح! يجب إدخال 9 خانات دقيقة ومطابقة لخوارزمية Luhn.")
+                cleaned_id = re.sub(r"\D", "", clean_numeric_string(id_num))
+                cleaned_spouse = re.sub(r"\D", "", clean_numeric_string(spouse_id_num))
+
+                if not validate_palestinian_id(cleaned_id):
+                    st.error("❌ رقم هوية رب الأسرة غير صالح! يجب إدخال 9 خانات دقيقة ومطابقة لخوارزمية Luhn.")
+                elif cleaned_spouse and not validate_palestinian_id(cleaned_spouse):
+                    st.error("❌ رقم هوية الزوج/الزوجة المدخل غير صالح! اتركه فارغاً إذا لم يتوفر، أو أدخل 9 خانات صحيحة.")
+                elif cleaned_spouse and cleaned_spouse == cleaned_id:
+                    st.error("❌ لا يمكن أن يكون رقم هوية الزوج/الزوجة مطابقاً لرقم هوية رب الأسرة.")
                 elif not name.strip():
                     st.error("❌ يرجى كتابة الاسم الرباعي للمستفيد لحفظ السجل.")
                 else:
-                    cleaned_id = re.sub(r"\D", "", clean_numeric_string(id_num))
-                    id_h = hash_id_for_lookup(cleaned_id)
-                    already_exists = bool(get_existing_id_hashes([id_h]))
+                    hashes_to_check = [hash_id_for_lookup(cleaned_id)]
+                    if cleaned_spouse:
+                        hashes_to_check.append(hash_id_for_lookup(cleaned_spouse))
+
+                    already_exists = bool(get_existing_id_hashes(hashes_to_check))
 
                     if is_researcher and already_exists:
                         st.error(
-                            "⛔ رقم الهوية هذا مسجل مسبقاً في النظام. بصفتك باحثاً ميدانياً لا تملك صلاحية تعديل السجلات القائمة؛ يرجى مراجعة المشرف العام أو المدير العام."
+                            "⛔ رقم الهوية (أو رقم هوية الزوج/الزوجة) مسجل مسبقاً في النظام. بصفتك باحثاً ميدانياً لا تملك صلاحية تعديل السجلات القائمة؛ يرجى مراجعة المشرف العام أو المدير العام."
                         )
                     else:
                         record = build_encrypted_household_record(
                             {
                                 "id_number": cleaned_id,
+                                "spouse_id": cleaned_spouse,
                                 "name": name.strip(),
+                                "family_size": int(family_size),
+                                "governorate": governorate,
+                                "area_camp": area_camp.strip(),
                                 "phone": phone.strip(),
+                                "alt_phone": alt_phone.strip(),
                                 "vulnerable_breadwinner": v_bw,
                                 "critical_health_cases": c_health,
                                 "has_fragile_age_groups": f_age,
@@ -1228,7 +1392,7 @@ else:
                             if already_exists and not is_researcher:
                                 st.info(f"🔄 تم تحديث السجل السابق للهوية المنتهية بـ `{record['id_last4']}` لمنع التكرار.")
                             st.success(
-                                f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']})"
+                                f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']}) — تم تفريغ الحقول لإدخال حالة جديدة."
                             )
                             if record["triggers"]:
                                 st.caption(f"مبررات التصنيف: {record['triggers']}")
@@ -1239,11 +1403,11 @@ else:
     if tab4 is not None:
         with tab4:
             st.subheader("📦 تتبع تسليم المساعدات والتحقق من الاستحقاق")
-            st.markdown("أدخل رقم الهوية الكامل (9 خانات) للتحقق من الاستحقاق ومنع الازدواجية قبل الصرف، ثم وثّق عملية التسليم.")
+            st.markdown("أدخل رقم الهوية الكامل (9 خانات لرب الأسرة أو الزوج/الزوجة) للتحقق من الاستحقاق ومنع الازدواجية قبل الصرف.")
 
             col_search, col_btn = st.columns([3, 1])
             with col_search:
-                lookup_id = st.text_input("رقم هوية رب الأسرة (9 خانات كاملة)", max_chars=9, key="aid_lookup_id")
+                lookup_id = st.text_input("رقم الهوية (9 خانات كاملة)", max_chars=9, key="aid_lookup_id")
             with col_btn:
                 st.write("")
                 st.write("")
@@ -1263,9 +1427,10 @@ else:
                         days_last = found_hh.get("days_since_last_aid", 0)
                         st.markdown(
                             f"""
-- **المستفيد:** {found_hh.get('display_name', '—')}
+- **المستفيد:** {found_hh.get('display_name', '—')} | **عدد الأفراد:** `{found_hh.get('family_size', 1)}`
+- **الموقع:** {found_hh.get('governorate', '—')} — {found_hh.get('area_camp', '—')}
 - **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)})
-- **المأوى:** {found_hh.get('shelter_type', '—')} | **الجوال:** `{found_hh.get('display_phone', '—')}`
+- **المأوى:** {found_hh.get('shelter_type', '—')} | **الجوال الأساسي:** `{found_hh.get('display_phone', '—')}` | **البديل:** `{found_hh.get('display_alt_phone', '—')}`
 - **الأيام منذ آخر مساعدة:** `{days_last}` يوم
                             """
                         )
@@ -1277,7 +1442,7 @@ else:
                         else:
                             st.success(f"✅ الأسرة مؤهلة للصرف (مرّ {days_last} يوماً منذ آخر مساعدة).")
 
-                        with st.form("aid_delivery_form"):
+                        with st.form("aid_delivery_form", clear_on_submit=True):
                             aid_type = st.selectbox(
                                 "نوع المساعدة المسلمة",
                                 [
@@ -1350,7 +1515,7 @@ else:
 
             with col_add:
                 st.markdown("### ➕ تسجيل عضو / مستخدم جديد")
-                with st.form("add_user_form"):
+                with st.form("add_user_form", clear_on_submit=True):
                     new_name = st.text_input("اسم الموظف / العضو")
                     new_email = st.text_input("البريد الإلكتروني المخصص للدخول", placeholder="user@domain.com").strip().lower()
                     new_pass = st.text_input("تعيين كلمة المرور (8 خانات على الأقل)", type="password")
