@@ -71,6 +71,16 @@ GOVERNORATES_LIST = [
     "غير محدد",
 ]
 
+SHELTERS_OPTIONS = [
+    "خيمة",
+    "عراء",
+    "خيمة قماشية",
+    "مبنى سليم",
+    "شقة مستأجرة",
+    "مستضاف لدى أقارب",
+    "مركز إيواء",
+]
+
 PBKDF2_ITERATIONS = 260_000
 SESSION_COOKIE_NAME = "ggs_secure_session_v1"
 SESSION_TTL_HOURS = 8
@@ -525,7 +535,7 @@ def mask_manager_references(df: pd.DataFrame, col_name: str, gm_emails: set[str]
     return masked_df
 
 
-# 6. طبقة التعامل السحابي الصارم والمشفر مع البيانات (مع عزل RPC للباحث الميداني)
+# 6. طبقة التعامل السحابي الصارم والمشفر مع البيانات (مع عزل RPC والاستكمال الذكي)
 def get_existing_id_hashes(candidate_hashes: list[str]) -> set[str]:
     """يفحص وجود بصمات الهويات (سواء كرب أسرة أو زوج/زوجة). للباحث الميداني يعمل عبر RPC معزولة."""
     clean_candidates = [h for h in set(candidate_hashes) if h]
@@ -558,8 +568,20 @@ def get_existing_id_hashes(candidate_hashes: list[str]) -> set[str]:
     return existing
 
 
+def inspect_missing_fields_for_researcher(id_number: str) -> dict:
+    """يفحص الحقول الناقصة لسجل موجود دون كشف أي بيانات شخصية للباحث الميداني."""
+    id_h = hash_id_for_lookup(id_number)
+    try:
+        res = supabase.rpc("researcher_inspect_missing_fields", {"target_hash": id_h}).execute()
+        if isinstance(res.data, dict):
+            return res.data
+    except Exception:
+        pass
+    return {"exists": False, "missing_fields": []}
+
+
 def save_households_records_strict(records: list[dict], allow_update: bool = True) -> tuple[bool, str]:
-    """يحفظ السجلات. عند جلسة الباحث الميداني يفرض الحفظ عبر RPC بصلاحية researcher_role (INSERT فقط)."""
+    """يحفظ السجلات. عند جلسة الباحث الميداني يفرض الحفظ عبر RPC بصلاحية researcher_role."""
     if not records:
         return False, "لا توجد سجلات صالحة للحفظ."
 
@@ -581,7 +603,7 @@ def save_households_records_strict(records: list[dict], allow_update: bool = Tru
                 and (not r.get("spouse_id_hash") or r["spouse_id_hash"] not in existing_hashes)
             ]
             if not records:
-                return False, "⛔ جميع الهويات المدخلة (أو هويات الأزواج المرتبطة) مسجلة مسبقاً. لا تملك صلاحية تعديل السجلات القائمة."
+                return False, "⛔ جميع الهويات المدخلة (أو هويات الأزواج المرتبطة) مسجلة مسبقاً."
 
             if is_researcher_session:
                 res = supabase.rpc("researcher_insert_households", {"records": records}).execute()
@@ -598,6 +620,21 @@ def save_households_records_strict(records: list[dict], allow_update: bool = Tru
             False,
             f"❌ فشل الحفظ السحابي! لم يتم حفظ البيانات؛ يرجى عدم إغلاق الصفحة والمحاولة مجدداً. التفاصيل: {err}",
         )
+
+
+def enrich_existing_household_for_researcher(record: dict) -> tuple[bool, str]:
+    """يستكمل الحقول الفارغة فقط لسجل موجود عبر RPC مقيد للباحث الميداني دون حذف أي بيانات سابقة."""
+    try:
+        res = supabase.rpc("researcher_enrich_missing_fields", {"record": record}).execute()
+        if res.data:
+            log_security_audit(
+                "RESEARCHER_ENRICH_MISSING",
+                f"استكمال نواقص السجل المنتهي بـ {record.get('id_last4', '****')}",
+            )
+            return True, "✅ تم استكمال الحقول الناقصة للسجل المسجل مسبقاً بنجاح، مع الحفاظ الكامل على البيانات السابقة."
+        return False, "⚠️ لم يتم العثور على السجل أو لم تكن هناك حقول ناقصة قابلة للتحديث."
+    except Exception as err:
+        return False, f"❌ تعذر استكمال البيانات الناقصة: {err}"
 
 
 def fetch_households_secure(reveal_pii: bool = False) -> pd.DataFrame:
@@ -713,10 +750,14 @@ def find_household_by_id_secure(id_number: str, reveal_pii: bool = False) -> dic
         row["days_since_last_aid"] = int(max(0, (today_ts - last_dt).days)) if pd.notna(last_dt) else 999
 
         if can_decrypt:
+            row["display_id"] = decrypt_pii(row.get("encrypted_id", ""))
+            row["display_spouse_id"] = decrypt_pii(row.get("encrypted_spouse_id", ""))
             row["display_name"] = decrypt_pii(row.get("encrypted_name", ""))
             row["display_phone"] = decrypt_pii(row.get("encrypted_phone", ""))
-            row["display_alt_phone"] = decrypt_pii(row.get("encrypted_alt_phone", "")) or "—"
+            row["display_alt_phone"] = decrypt_pii(row.get("encrypted_alt_phone", ""))
         else:
+            row["display_id"] = "*****" + str(row.get("id_last4", ""))
+            row["display_spouse_id"] = "*****" + str(row.get("spouse_id_last4", "")) if row.get("spouse_id_last4") else ""
             row["display_name"] = row.get("masked_name", "—")
             row["display_phone"] = row.get("masked_phone", "—")
             row["display_alt_phone"] = row.get("masked_alt_phone", "—")
@@ -845,6 +886,33 @@ def log_aid_delivery_secure(
         return True, f"✅ تم توثيق التسليم سحابياً وتحديث تصنيف الأسرة إلى: {new_cat}."
     except Exception as err:
         return False, f"❌ تعذر إتمام عملية التسليم: {err}"
+
+
+# دوال تهيئة وتفريغ حقول نموذج الإدخال الفردي
+FORM_DEFAULTS = {
+    "hh_form_id": "",
+    "hh_form_spouse_id": "",
+    "hh_form_name": "",
+    "hh_form_family_size": 5,
+    "hh_form_gov": GOVERNORATES_LIST[0],
+    "hh_form_area": "",
+    "hh_form_phone": "",
+    "hh_form_alt_phone": "",
+    "hh_form_shelter": SHELTERS_OPTIONS[0],
+    "hh_form_v_bw": False,
+    "hh_form_c_health": False,
+    "hh_form_f_age": False,
+    "hh_form_days_aid": 0,
+}
+
+for k, v in FORM_DEFAULTS.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+
+def reset_household_form_state():
+    for k, v in FORM_DEFAULTS.items():
+        st.session_state[k] = v
 
 
 # تهيئة حالة الجلسة واستعادتها من الكوكي المشفر عند تحديث الصفحة (Refresh)
@@ -1000,7 +1068,7 @@ else:
         )
     else:
         st.info(
-            "🛡️ صلاحيات الباحث الميداني: يمكنك إضافة حالات أسر جديدة (فردياً أو جماعياً) فقط. يتم تشفير البيانات وحفظها عبر قناة إدراج معزولة تمنع قراءة أو تعديل السجلات القائمة."
+            "🛡️ صلاحيات الباحث الميداني: يمكنك إضافة حالات أسر جديدة، أو استكمال الحقول الناقصة للسجلات القديمة فقط دون تعديل أو حذف البيانات المسجلة مسبقاً."
         )
         tab2, tab3 = st.tabs(
             [
@@ -1281,20 +1349,20 @@ else:
             except Exception as e:
                 st.error(f"❌ مشكلة في معالجة الملف: {e}")
 
-    # 3. إدخال حالة فردية سريعة (مع فحص الهوية الفوري + تفريغ تلقائي بعد الحفظ)
+    # 3. إدخال حالة فردية سريعة + الاستكمال الذكي للبيانات الناقصة
     with tab3:
         if is_researcher:
-            st.subheader("✍️ تسجيل حالة أسرة جديدة (إضافة مشفرة فقط)")
+            st.subheader("✍️ تسجيل حالة جديدة أو استكمال نواقص سجل قديم")
         else:
             st.subheader("✍️ إدخال أو تحديث بيانات مستفيد فردي")
 
-        # أداة التحقق الفوري من الهوية قبل تعبئة النموذج لتوفير وقت الباحث الميداني
+        # أداة الفحص السريع وجلب البيانات للتعديل / فحص النواقص
         with st.container(border=True):
-            st.markdown("**🔍 فحص سريع للهوية قبل الإدخال (اختياري):**")
+            st.markdown("**🔍 فحص سريع للهوية (للتحقق من وجودها أو جلبها لاستكمال النواقص):**")
             chk_col1, chk_col2 = st.columns([3, 1])
             with chk_col1:
                 quick_id = st.text_input(
-                    "أدخل رقم الهوية (9 خانات) للتحقق الفوري من صحتها وعدم تكرارها",
+                    "أدخل رقم الهوية (9 خانات)",
                     max_chars=9,
                     key="quick_id_verify_input",
                     label_visibility="collapsed",
@@ -1308,43 +1376,85 @@ else:
                 if not validate_palestinian_id(cleaned_quick):
                     st.error("❌ رقم الهوية غير صالح رياضياً (يرجى مراجعة الأرقام المدخلة).")
                 else:
-                    exists_quick = bool(get_existing_id_hashes([hash_id_for_lookup(cleaned_quick)]))
-                    if exists_quick:
-                        if is_researcher:
-                            st.error("⛔ هذه الهوية مسجلة مسبقاً في النظام! لا يمكن إضافتها مرة أخرى.")
+                    if is_researcher:
+                        info_res = inspect_missing_fields_for_researcher(cleaned_quick)
+                        if info_res.get("exists"):
+                            missing_list = info_res.get("missing_fields") or []
+                            if missing_list:
+                                st.warning(
+                                    f"⚠️ هذه الهوية مسجلة مسبقاً ولكن ينقصها البيانات التالية: **{('، '.join(missing_list))}**.\n\n"
+                                    "يمكنك تعبئة النموذج أدناه بالبيانات الناقصة وسيقوم النظام بإكمالها تلقائياً دون مسح البيانات السابقة."
+                                )
+                            else:
+                                st.info("ℹ️ هذه الهوية مسجلة مسبقاً وبياناتها الأساسية مكتملة.")
                         else:
-                            st.warning("⚠️ هذه الهوية مسجلة مسبقاً؛ إدخالها أدناه سيقوم بتحديث بيانات الأسرة.")
+                            st.success("✅ رقم الهوية سليم وجديد تماماً — يمكنك متابعة التعبئة.")
                     else:
-                        st.success("✅ رقم الهوية سليم وجديد تماماً — يمكنك متابعة التعبئة.")
+                        existing_hh = find_household_by_id_secure(cleaned_quick, reveal_pii=is_manager)
+                        if existing_hh is not None:
+                            st.warning(
+                                f"⚠️ هذه الهوية مسجلة مسبقاً باسم: **{existing_hh.get('display_name', '—')}** | "
+                                f"التصنيف: **{existing_hh.get('category', '—')}**."
+                            )
+                            if st.button("📥 تحميل البيانات المسجلة للتعديل واستكمال النواقص", key="load_existing_hh_btn"):
+                                st.session_state["hh_form_id"] = cleaned_quick
+                                sp_id = existing_hh.get("display_spouse_id", "")
+                                st.session_state["hh_form_spouse_id"] = sp_id if (sp_id and not sp_id.startswith("*")) else ""
+                                disp_nm = existing_hh.get("display_name", "")
+                                st.session_state["hh_form_name"] = disp_nm if (disp_nm and "*" not in disp_nm) else ""
+                                st.session_state["hh_form_family_size"] = int(existing_hh.get("family_size") or 5)
+                                gov_val = existing_hh.get("governorate")
+                                st.session_state["hh_form_gov"] = gov_val if gov_val in GOVERNORATES_LIST else GOVERNORATES_LIST[0]
+                                st.session_state["hh_form_area"] = existing_hh.get("area_camp") or ""
+                                ph_val = existing_hh.get("display_phone", "")
+                                st.session_state["hh_form_phone"] = ph_val if (ph_val and "*" not in ph_val and "🔒" not in ph_val) else ""
+                                alt_ph_val = existing_hh.get("display_alt_phone", "")
+                                st.session_state["hh_form_alt_phone"] = alt_ph_val if (alt_ph_val and "*" not in alt_ph_val and "—" not in alt_ph_val) else ""
+                                sh_val = existing_hh.get("shelter_type")
+                                st.session_state["hh_form_shelter"] = sh_val if sh_val in SHELTERS_OPTIONS else SHELTERS_OPTIONS[0]
+                                st.session_state["hh_form_v_bw"] = parse_bool(existing_hh.get("vulnerable_breadwinner", False))
+                                st.session_state["hh_form_c_health"] = parse_bool(existing_hh.get("critical_health_cases", False))
+                                st.session_state["hh_form_f_age"] = parse_bool(existing_hh.get("has_fragile_age_groups", False))
+                                st.session_state["hh_form_days_aid"] = int(min(3650, existing_hh.get("days_since_last_aid") or 0))
+                                st.rerun()
+                        else:
+                            st.success("✅ رقم الهوية سليم وجديد تماماً — يمكنك متابعة التعبئة.")
 
-        # النموذج الرئيسي مع تفريغ الحقول تلقائياً بعد الحفظ الناجح (clear_on_submit=True)
-        with st.form("household_form", clear_on_submit=True):
+        # النموذج الرئيسي (مرتبط بـ session_state لدعم التحميل والتفريغ التلقائي)
+        with st.form("household_form"):
             col_a, col_b = st.columns(2)
             with col_a:
-                id_num = st.text_input("رقم الهوية الفلسطينية لرب الأسرة (9 خانات) *", max_chars=9)
+                id_num = st.text_input("رقم الهوية الفلسطينية لرب الأسرة (9 خانات) *", max_chars=9, key="hh_form_id")
                 spouse_id_num = st.text_input(
                     "رقم هوية الزوج / الزوجة (اختياري - لمنع الازدواجية)",
                     max_chars=9,
                     placeholder="9 خانات إن وُجد",
+                    key="hh_form_spouse_id",
                 )
-                name = st.text_input("اسم رب الأسرة الرباعي *")
-                family_size = st.number_input("عدد أفراد الأسرة الفعلي *", min_value=1, max_value=30, value=5)
-                governorate = st.selectbox("المحافظة *", GOVERNORATES_LIST)
-                area_camp = st.text_input("المنطقة / الحي / اسم المخيم", placeholder="مثال: المواصي - مخيم النور")
+                name = st.text_input("اسم رب الأسرة الرباعي *", key="hh_form_name")
+                family_size = st.number_input("عدد أفراد الأسرة الفعلي *", min_value=1, max_value=30, key="hh_form_family_size")
+                governorate = st.selectbox("المحافظة *", GOVERNORATES_LIST, key="hh_form_gov")
+                area_camp = st.text_input("المنطقة / الحي / اسم المخيم", placeholder="مثال: المواصي - مخيم النور", key="hh_form_area")
 
             with col_b:
-                phone = st.text_input("رقم الجوال الأساسي للتواصل (مثال: 0599123456)")
-                alt_phone = st.text_input("رقم جوال بديل / واتساب (اختياري)", placeholder="0569123456")
-                shelter = st.selectbox(
-                    "تصنيف المأوى",
-                    ["خيمة", "عراء", "خيمة قماشية", "مبنى سليم", "شقة مستأجرة", "مستضاف لدى أقارب", "مركز إيواء"],
-                )
-                v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن / مصاب)")
-                c_health = st.checkbox("هل توجد حالات صحية حرجة أو إعاقات بالأسرة؟")
-                f_age = st.checkbox("وجود رضع أو كبار سن في نفس المسكن")
-                days_aid = st.number_input("الأيام المنقضية منذ آخر مساعدة", min_value=0, max_value=3650, value=0)
+                phone = st.text_input("رقم الجوال الأساسي للتواصل (مثال: 0599123456)", key="hh_form_phone")
+                alt_phone = st.text_input("رقم جوال بديل / واتساب (اختياري)", placeholder="0569123456", key="hh_form_alt_phone")
+                shelter = st.selectbox("تصنيف المأوى", SHELTERS_OPTIONS, key="hh_form_shelter")
+                v_bw = st.checkbox("هل المعيل هش؟ (أرملة / مطلقة / مسن / مصاب)", key="hh_form_v_bw")
+                c_health = st.checkbox("هل توجد حالات صحية حرجة أو إعاقات بالأسرة؟", key="hh_form_c_health")
+                f_age = st.checkbox("وجود رضع أو كبار سن في نفس المسكن", key="hh_form_f_age")
+                days_aid = st.number_input("الأيام المنقضية منذ آخر مساعدة", min_value=0, max_value=3650, key="hh_form_days_aid")
 
-            submit = st.form_submit_button("🔐 تشفير وحفظ السجل وتصنيف الهشاشة", use_container_width=True)
+            col_sub, col_clr = st.columns([4, 1])
+            with col_sub:
+                submit = st.form_submit_button("🔐 تشفير وحفظ السجل وتصنيف الهشاشة", use_container_width=True)
+            with col_clr:
+                clear_btn = st.form_submit_button("تفريغ الحقول 🧹", use_container_width=True)
+
+            if clear_btn:
+                reset_household_form_state()
+                st.rerun()
+
             if submit:
                 cleaned_id = re.sub(r"\D", "", clean_numeric_string(id_num))
                 cleaned_spouse = re.sub(r"\D", "", clean_numeric_string(spouse_id_num))
@@ -1364,38 +1474,44 @@ else:
 
                     already_exists = bool(get_existing_id_hashes(hashes_to_check))
 
+                    record = build_encrypted_household_record(
+                        {
+                            "id_number": cleaned_id,
+                            "spouse_id": cleaned_spouse,
+                            "name": name.strip(),
+                            "family_size": int(family_size),
+                            "governorate": governorate,
+                            "area_camp": area_camp.strip(),
+                            "phone": phone.strip(),
+                            "alt_phone": alt_phone.strip(),
+                            "vulnerable_breadwinner": v_bw,
+                            "critical_health_cases": c_health,
+                            "has_fragile_age_groups": f_age,
+                            "shelter_type": shelter,
+                            "days_since_last_aid": days_aid,
+                        },
+                        entered_by=current_user_tag,
+                    )
+
                     if is_researcher and already_exists:
-                        st.error(
-                            "⛔ رقم الهوية (أو رقم هوية الزوج/الزوجة) مسجل مسبقاً في النظام. بصفتك باحثاً ميدانياً لا تملك صلاحية تعديل السجلات القائمة؛ يرجى مراجعة المشرف العام أو المدير العام."
-                        )
+                        # استكمال الحقول الفارغة فقط للسجل القديم دون تخريب البيانات المسجلة سابقاً
+                        ok, msg = enrich_existing_household_for_researcher(record)
+                        if ok:
+                            st.success(msg)
+                            reset_household_form_state()
+                        else:
+                            st.error(msg)
                     else:
-                        record = build_encrypted_household_record(
-                            {
-                                "id_number": cleaned_id,
-                                "spouse_id": cleaned_spouse,
-                                "name": name.strip(),
-                                "family_size": int(family_size),
-                                "governorate": governorate,
-                                "area_camp": area_camp.strip(),
-                                "phone": phone.strip(),
-                                "alt_phone": alt_phone.strip(),
-                                "vulnerable_breadwinner": v_bw,
-                                "critical_health_cases": c_health,
-                                "has_fragile_age_groups": f_age,
-                                "shelter_type": shelter,
-                                "days_since_last_aid": days_aid,
-                            },
-                            entered_by=current_user_tag,
-                        )
                         ok, msg = save_households_records_strict([record], allow_update=not is_researcher)
                         if ok:
                             if already_exists and not is_researcher:
                                 st.info(f"🔄 تم تحديث السجل السابق للهوية المنتهية بـ `{record['id_last4']}` لمنع التكرار.")
                             st.success(
-                                f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']}) — تم تفريغ الحقول لإدخال حالة جديدة."
+                                f"{msg} | التصنيف التلقائي: **{record['category']}** (الدرجة: {record['vulnerability_score']})"
                             )
                             if record["triggers"]:
                                 st.caption(f"مبررات التصنيف: {record['triggers']}")
+                            reset_household_form_state()
                         else:
                             st.error(msg)
 
