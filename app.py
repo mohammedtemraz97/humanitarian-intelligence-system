@@ -86,6 +86,27 @@ SHELTERS_OPTIONS = [
     "مركز إيواء",
 ]
 
+GENDER_OPTIONS = [
+    "ذكر",
+    "أنثى",
+]
+
+MARITAL_STATUS_OPTIONS = [
+    "متزوج",
+    "أعزب",
+    "مطلق",
+    "أرمل",
+]
+
+APPEAL_TYPES_OPTIONS = [
+    "خيمة",
+    "شوادر",
+    "علاج",
+    "رسوم جامعية",
+    "مساعدات نقدية",
+    "أخرى",
+]
+
 AID_TYPES_LIST = [
     "سلة غذائية",
     "حقيبة صحية/نظافة",
@@ -239,7 +260,6 @@ def log_security_audit(action: str, target_info: str = "", notify_tg: bool = Fal
         )
 
 
-# دوال تذكرة الجلسة المشفرة
 def create_session_token(email: str, role: str, name: str, ttl_hours: int = SESSION_TTL_HOURS) -> str:
     payload = {
         "email": email,
@@ -319,6 +339,22 @@ def safe_int(value, default: int = 0, min_val: int = 0) -> int:
         return default
 
 
+def parse_birth_date_str(value) -> str | None:
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = clean_numeric_string(value)
+    if not text:
+        return None
+    parsed = pd.to_datetime(text, errors="coerce")
+    if pd.notna(parsed):
+        return parsed.date().isoformat()
+    return None
+
+
 def validate_palestinian_id(identity_number: str) -> bool:
     cleaned_id = re.sub(r"\D", "", clean_numeric_string(identity_number))
     if len(cleaned_id) != 9 or cleaned_id == "000000000":
@@ -360,19 +396,35 @@ def calculate_vulnerability_score(row: dict) -> tuple:
     if parse_bool(row.get("critical_health_cases", False)):
         score += 25
         reasons.append("وجود حالات صحية حرجة/إعاقات [+25]")
-    if parse_bool(row.get("has_fragile_age_groups", False)):
+
+    has_elderly = parse_bool(row.get("has_elderly", False))
+    has_preg = parse_bool(row.get("has_pregnant_nursing", False))
+    has_infants = parse_bool(row.get("has_infants_under_2", False))
+    legacy_fragile = parse_bool(row.get("has_fragile_age_groups", False))
+
+    if has_elderly:
+        score += 10
+        reasons.append("وجود كبار سن [+10]")
+    if has_preg:
+        score += 10
+        reasons.append("وجود حامل أو مرضع [+10]")
+    if has_infants:
+        score += 10
+        reasons.append("وجود أطفال أقل من سنتين [+10]")
+    if not (has_elderly or has_preg or has_infants) and legacy_fragile:
         score += 20
-        reasons.append("وجود رضع أو مسنين أو حامل/مرضع بالأسرة [+20]")
+        reasons.append("فئات عمرية هشة [+20]")
 
     shelter_val = clean_numeric_string(row.get("shelter_type", ""))
     if shelter_val in ["خيمة", "عراء", "خيمة قماشية"]:
         score += 15
         reasons.append("مأوى غير ملائم (خيمة/عراء) [+15]")
 
-    days_val = safe_int(row.get("days_since_last_aid", 0), default=0)
-    if days_val > 30:
-        score += 10
-        reasons.append("لم يتلقَّ مساعدات منذ > 30 يوماً [+10]")
+    if "days_since_last_aid" in row and row.get("days_since_last_aid") is not None:
+        days_val = safe_int(row.get("days_since_last_aid", 0), default=0)
+        if days_val > 30:
+            score += 10
+            reasons.append("لم يتلقَّ مساعدات منذ > 30 يوماً [+10]")
 
     if score >= 75:
         category = "A (حرج جداً)"
@@ -390,31 +442,33 @@ def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
     id_cleaned = re.sub(r"\D", "", clean_numeric_string(raw.get("id_number", "")))
     spouse_cleaned = re.sub(r"\D", "", clean_numeric_string(raw.get("spouse_id", "")))
     name_clean = clean_numeric_string(raw.get("name", ""))
+    spouse_name_clean = clean_numeric_string(raw.get("spouse_name", ""))
+    birth_dt_str = parse_birth_date_str(raw.get("birth_date"))
+    gender_clean = clean_numeric_string(raw.get("gender", "")) or "غير محدد"
+    marital_clean = clean_numeric_string(raw.get("marital_status", "")) or "متزوج"
     phone_std = standardize_phone(raw.get("phone", ""))
     alt_phone_std = standardize_phone(raw.get("alt_phone", ""))
     shelter_clean = clean_numeric_string(raw.get("shelter_type", "")) or "غير محدد"
+    appeal_clean = clean_numeric_string(raw.get("appeal_type", "")) or "أخرى"
     gov_clean = clean_numeric_string(raw.get("governorate", "")) or "غير محدد"
     area_clean = clean_numeric_string(raw.get("area_camp", ""))
     family_sz = safe_int(raw.get("family_size", 1), default=1, min_val=1)
 
     v_bw = parse_bool(raw.get("vulnerable_breadwinner", False))
     c_health = parse_bool(raw.get("critical_health_cases", False))
-    f_age = parse_bool(raw.get("has_fragile_age_groups", False))
-    days_aid = safe_int(raw.get("days_since_last_aid", 0), default=0)
-
-    last_aid_dt = (
-        (pd.Timestamp.today() - pd.Timedelta(days=days_aid)).date().isoformat()
-        if days_aid < 3650
-        else None
-    )
+    h_elderly = parse_bool(raw.get("has_elderly", False))
+    h_preg = parse_bool(raw.get("has_pregnant_nursing", False))
+    h_infants = parse_bool(raw.get("has_infants_under_2", False))
+    f_age_combined = h_elderly or h_preg or h_infants
 
     score, cat, trig = calculate_vulnerability_score(
         {
             "vulnerable_breadwinner": v_bw,
             "critical_health_cases": c_health,
-            "has_fragile_age_groups": f_age,
+            "has_elderly": h_elderly,
+            "has_pregnant_nursing": h_preg,
+            "has_infants_under_2": h_infants,
             "shelter_type": shelter_clean,
-            "days_since_last_aid": days_aid,
         }
     )
 
@@ -429,6 +483,11 @@ def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
         "encrypted_spouse_id": encrypt_pii(spouse_cleaned) if has_valid_spouse else "",
         "encrypted_name": encrypt_pii(name_clean),
         "masked_name": mask_full_name(name_clean),
+        "encrypted_spouse_name": encrypt_pii(spouse_name_clean),
+        "masked_spouse_name": mask_full_name(spouse_name_clean),
+        "birth_date": birth_dt_str,
+        "gender": gender_clean,
+        "marital_status": marital_clean,
         "encrypted_phone": encrypt_pii(phone_std),
         "masked_phone": mask_phone_number(phone_std),
         "encrypted_alt_phone": encrypt_pii(alt_phone_std),
@@ -438,9 +497,12 @@ def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
         "area_camp": area_clean,
         "vulnerable_breadwinner": v_bw,
         "critical_health_cases": c_health,
-        "has_fragile_age_groups": f_age,
+        "has_elderly": h_elderly,
+        "has_pregnant_nursing": h_preg,
+        "has_infants_under_2": h_infants,
+        "has_fragile_age_groups": f_age_combined,
         "shelter_type": shelter_clean,
-        "last_aid_date": last_aid_dt,
+        "appeal_type": appeal_clean,
         "vulnerability_score": int(score),
         "category": cat,
         "triggers": trig,
@@ -680,7 +742,7 @@ def build_team_activity_summary(all_users: dict, households_df: pd.DataFrame, de
     return pd.DataFrame(summary_list)
 
 
-# 6. طبقة التعامل السحابي الصارم والمشفر مع البيانات (مع عزل RPC والاستكمال الذكي والحجر)
+# 6. طبقة التعامل السحابي الصارم والمشفر مع البيانات
 def get_existing_id_hashes(candidate_hashes: list[str]) -> set[str]:
     clean_candidates = [h for h in set(candidate_hashes) if h]
     if not clean_candidates:
@@ -784,7 +846,6 @@ def enrich_existing_household_for_researcher(record: dict) -> tuple[bool, str]:
 
 
 def quarantine_household_record(id_number: str, reason: str, actor_tag: str) -> tuple[bool, str]:
-    """نقل سجل إلى الحجر/الأرشيف الآمن (Soft Delete) للمدير العام فقط."""
     if st.session_state.get("user_role") != "General Manager":
         return False, "⛔ هذه الصلاحية محصورة بالمدير العام فقط."
     id_h = hash_id_for_lookup(id_number)
@@ -811,7 +872,6 @@ def quarantine_household_record(id_number: str, reason: str, actor_tag: str) -> 
 
 
 def restore_quarantined_household(id_hash: str) -> tuple[bool, str]:
-    """استرجاع سجل من الحجر إلى القائمة النشطة (للمدير العام فقط)."""
     if st.session_state.get("user_role") != "General Manager":
         return False, "⛔ هذه الصلاحية محصورة بالمدير العام فقط."
     try:
@@ -843,9 +903,11 @@ def fetch_households_secure(reveal_pii: bool = False, include_quarantined: bool 
         log_security_audit("DECRYPT_HOUSEHOLDS_VIEW", "كشف البيانات الشخصية الكاملة في لوحة المؤشرات/التوزيع", notify_tg=True)
     else:
         select_cols = (
-            "id_hash, id_last4, spouse_id_hash, spouse_id_last4, masked_name, masked_phone, masked_alt_phone, "
+            "id_hash, id_last4, spouse_id_hash, spouse_id_last4, masked_name, masked_spouse_name, "
+            "birth_date, gender, marital_status, masked_phone, masked_alt_phone, "
             "family_size, governorate, area_camp, vulnerable_breadwinner, critical_health_cases, "
-            "has_fragile_age_groups, shelter_type, last_aid_date, vulnerability_score, category, triggers, "
+            "has_elderly, has_pregnant_nursing, has_infants_under_2, has_fragile_age_groups, "
+            "shelter_type, appeal_type, last_aid_date, vulnerability_score, category, triggers, "
             "entered_by, is_quarantined, quarantine_reason, quarantined_by, quarantined_at"
         )
 
@@ -892,17 +954,20 @@ def fetch_households_secure(reveal_pii: bool = False, include_quarantined: bool 
         .astype(int)
     )
 
-    if "family_size" not in df.columns:
-        df["family_size"] = 1
-    df["family_size"] = df["family_size"].fillna(1).astype(int)
+    for col_name, default_val in [
+        ("family_size", 1),
+        ("governorate", "غير محدد"),
+        ("area_camp", ""),
+        ("gender", "غير محدد"),
+        ("marital_status", "متزوج"),
+        ("appeal_type", "أخرى"),
+        ("birth_date", "—"),
+    ]:
+        if col_name not in df.columns:
+            df[col_name] = default_val
+        df[col_name] = df[col_name].fillna(default_val)
 
-    if "governorate" not in df.columns:
-        df["governorate"] = "غير محدد"
-    df["governorate"] = df["governorate"].fillna("غير محدد")
-
-    if "area_camp" not in df.columns:
-        df["area_camp"] = ""
-    df["area_camp"] = df["area_camp"].fillna("")
+    df["family_size"] = df["family_size"].astype(int)
 
     if can_decrypt:
         df["id_number"] = df["encrypted_id"].apply(decrypt_pii)
@@ -910,6 +975,9 @@ def fetch_households_secure(reveal_pii: bool = False, include_quarantined: bool 
             lambda x: decrypt_pii(x) if x else "—"
         )
         df["name"] = df["encrypted_name"].apply(decrypt_pii)
+        df["spouse_name"] = df.get("encrypted_spouse_name", pd.Series([""] * len(df))).apply(
+            lambda x: decrypt_pii(x) if x else "—"
+        )
         df["standardized_phone"] = df["encrypted_phone"].apply(decrypt_pii)
         df["alt_phone"] = df.get("encrypted_alt_phone", pd.Series([""] * len(df))).apply(
             lambda x: decrypt_pii(x) if x else "—"
@@ -920,6 +988,7 @@ def fetch_households_secure(reveal_pii: bool = False, include_quarantined: bool 
             lambda x: f"*****{x}" if pd.notna(x) and str(x).strip() else "—"
         )
         df["name"] = df["masked_name"]
+        df["spouse_name"] = df.get("masked_spouse_name", pd.Series(["—"] * len(df))).fillna("—")
         df["standardized_phone"] = df["masked_phone"]
         df["alt_phone"] = df.get("masked_alt_phone", pd.Series(["—"] * len(df))).fillna("—")
 
@@ -938,7 +1007,14 @@ def find_household_by_id_secure(id_number: str, reveal_pii: bool = False) -> dic
     select_cols = (
         "*"
         if can_decrypt
-        else "id_hash, id_last4, spouse_id_last4, masked_name, masked_phone, masked_alt_phone, family_size, governorate, area_camp, vulnerable_breadwinner, critical_health_cases, has_fragile_age_groups, shelter_type, last_aid_date, vulnerability_score, category, triggers, is_quarantined, quarantine_reason"
+        else (
+            "id_hash, id_last4, spouse_id_last4, masked_name, masked_spouse_name, "
+            "birth_date, gender, marital_status, masked_phone, masked_alt_phone, "
+            "family_size, governorate, area_camp, vulnerable_breadwinner, critical_health_cases, "
+            "has_elderly, has_pregnant_nursing, has_infants_under_2, has_fragile_age_groups, "
+            "shelter_type, appeal_type, last_aid_date, vulnerability_score, category, triggers, "
+            "is_quarantined, quarantine_reason"
+        )
     )
 
     try:
@@ -957,12 +1033,14 @@ def find_household_by_id_secure(id_number: str, reveal_pii: bool = False) -> dic
             row["display_id"] = decrypt_pii(row.get("encrypted_id", ""))
             row["display_spouse_id"] = decrypt_pii(row.get("encrypted_spouse_id", ""))
             row["display_name"] = decrypt_pii(row.get("encrypted_name", ""))
+            row["display_spouse_name"] = decrypt_pii(row.get("encrypted_spouse_name", ""))
             row["display_phone"] = decrypt_pii(row.get("encrypted_phone", ""))
             row["display_alt_phone"] = decrypt_pii(row.get("encrypted_alt_phone", ""))
         else:
             row["display_id"] = "*****" + str(row.get("id_last4", ""))
             row["display_spouse_id"] = "*****" + str(row.get("spouse_id_last4", "")) if row.get("spouse_id_last4") else ""
             row["display_name"] = row.get("masked_name", "—")
+            row["display_spouse_name"] = row.get("masked_spouse_name", "—")
             row["display_phone"] = row.get("masked_phone", "—")
             row["display_alt_phone"] = row.get("masked_alt_phone", "—")
         return row
@@ -1072,10 +1150,13 @@ def log_aid_delivery_secure(
 
         new_score, new_cat, new_trig = calculate_vulnerability_score(
             {
-                "vulnerable_breadwinner": hh["vulnerable_breadwinner"],
-                "critical_health_cases": hh["critical_health_cases"],
-                "has_fragile_age_groups": hh["has_fragile_age_groups"],
-                "shelter_type": hh["shelter_type"],
+                "vulnerable_breadwinner": hh.get("vulnerable_breadwinner", False),
+                "critical_health_cases": hh.get("critical_health_cases", False),
+                "has_elderly": hh.get("has_elderly", False),
+                "has_pregnant_nursing": hh.get("has_pregnant_nursing", False),
+                "has_infants_under_2": hh.get("has_infants_under_2", False),
+                "has_fragile_age_groups": hh.get("has_fragile_age_groups", False),
+                "shelter_type": hh.get("shelter_type", "غير محدد"),
                 "days_since_last_aid": 0,
             }
         )
@@ -1103,7 +1184,6 @@ def approve_batch_allocation_deliveries(
     batch_notes: str,
     delivered_by: str,
 ) -> tuple[bool, str]:
-    """اعتماد صرف جماعي لكشف التوزيع الذكي وتحديث تواريخ الاستلام لكل أسرة."""
     if st.session_state.get("user_role") not in {"General Manager", "General Supervisor"}:
         return False, "⛔ غير مصرح لك باعتماد كشوفات الصرف الجماعية."
     if selected_rows_df.empty:
@@ -1135,10 +1215,13 @@ def approve_batch_allocation_deliveries(
         for _, r in selected_rows_df.iterrows():
             new_score, new_cat, new_trig = calculate_vulnerability_score(
                 {
-                    "vulnerable_breadwinner": r["vulnerable_breadwinner"],
-                    "critical_health_cases": r["critical_health_cases"],
-                    "has_fragile_age_groups": r["has_fragile_age_groups"],
-                    "shelter_type": r["shelter_type"],
+                    "vulnerable_breadwinner": r.get("vulnerable_breadwinner", False),
+                    "critical_health_cases": r.get("critical_health_cases", False),
+                    "has_elderly": r.get("has_elderly", False),
+                    "has_pregnant_nursing": r.get("has_pregnant_nursing", False),
+                    "has_infants_under_2": r.get("has_infants_under_2", False),
+                    "has_fragile_age_groups": r.get("has_fragile_age_groups", False),
+                    "shelter_type": r.get("shelter_type", "غير محدد"),
                     "days_since_last_aid": 0,
                 }
             )
@@ -1162,21 +1245,27 @@ def approve_batch_allocation_deliveries(
         return False, f"❌ حدث خطأ أثناء اعتماد الصرف الجماعي: {err}"
 
 
-# تهيئة وتفريغ حقول نموذج الإدخال الفردي (عدد الأفراد الافتراضي = 1)
+# تهيئة وتفريغ حقول نموذج الإدخال الفردي
 FORM_DEFAULTS = {
     "hh_form_id": "",
-    "hh_form_spouse_id": "",
     "hh_form_name": "",
+    "hh_form_birth_date": date(1990, 1, 1),
+    "hh_form_gender": GENDER_OPTIONS[0],
+    "hh_form_marital_status": MARITAL_STATUS_OPTIONS[0],
+    "hh_form_spouse_id": "",
+    "hh_form_spouse_name": "",
     "hh_form_family_size": 1,
     "hh_form_gov": GOVERNORATES_LIST[0],
     "hh_form_area": "",
     "hh_form_phone": "",
     "hh_form_alt_phone": "",
     "hh_form_shelter": SHELTERS_OPTIONS[0],
+    "hh_form_appeal_type": APPEAL_TYPES_OPTIONS[0],
     "hh_form_v_bw": False,
     "hh_form_c_health": False,
-    "hh_form_f_age": False,
-    "hh_form_days_aid": 0,
+    "hh_form_elderly": False,
+    "hh_form_pregnant_nursing": False,
+    "hh_form_infants_under_2": False,
     "researcher_locked_fields": {},
 }
 
@@ -1305,7 +1394,6 @@ else:
     current_user_tag = f"{st.session_state.user_display_name} ({st.session_state.user_email})"
     gm_identities = get_manager_identities(directory_users)
 
-    # الشريط العلوي التفاعلي
     col_title, col_user, col_logout = st.columns([5, 4, 2])
     with col_title:
         st.title("🇵🇸 نظام الذكاء الإغاثي الموحد السحابي")
@@ -1330,7 +1418,6 @@ else:
             time.sleep(0.3)
             st.rerun()
 
-    # توزيع التبويبات حسب الصلاحيات
     if is_manager:
         tab1, tab_alloc, tab_gov, tab2, tab3, tab4, tab5 = st.tabs(
             [
@@ -1424,8 +1511,8 @@ else:
                     categories_list = ["الكل"] + sorted(db_df["category"].dropna().astype(str).unique().tolist())
                     selected_cat = st.selectbox("تصفية حسب تصنيف الهشاشة", categories_list, key="dash_cat")
                 with f_col4:
-                    shelters_list = ["الكل"] + sorted(db_df["shelter_type"].dropna().astype(str).unique().tolist())
-                    selected_shelter = st.selectbox("تصفية حسب المأوى", shelters_list, key="dash_shelter")
+                    appeals_list = ["الكل"] + sorted(db_df["appeal_type"].dropna().astype(str).unique().tolist())
+                    selected_appeal = st.selectbox("تصفية حسب نوع المناشدة", appeals_list, key="dash_appeal")
 
                 filtered_df = db_df.copy()
                 if search_query:
@@ -1434,6 +1521,7 @@ else:
                             filtered_df["id_number"].astype(str).str.contains(search_query, na=False)
                             | filtered_df["spouse_id_number"].astype(str).str.contains(search_query, na=False)
                             | filtered_df["name"].astype(str).str.contains(search_query, case=False, na=False)
+                            | filtered_df["spouse_name"].astype(str).str.contains(search_query, case=False, na=False)
                         ]
                     else:
                         cleaned_sq = re.sub(r"\D", "", search_query)
@@ -1451,20 +1539,24 @@ else:
                     filtered_df = filtered_df[filtered_df["governorate"].astype(str) == selected_gov]
                 if selected_cat != "الكل":
                     filtered_df = filtered_df[filtered_df["category"].astype(str) == selected_cat]
-                if selected_shelter != "الكل":
-                    filtered_df = filtered_df[filtered_df["shelter_type"].astype(str) == selected_shelter]
+                if selected_appeal != "الكل":
+                    filtered_df = filtered_df[filtered_df["appeal_type"].astype(str) == selected_appeal]
 
                 view_cols = [
                     "id_number",
-                    "spouse_id_number",
                     "name",
+                    "birth_date",
+                    "gender",
+                    "marital_status",
+                    "spouse_id_number",
+                    "spouse_name",
                     "family_size",
                     "governorate",
                     "area_camp",
                     "standardized_phone",
                     "alt_phone",
                     "shelter_type",
-                    "days_since_last_aid",
+                    "appeal_type",
                     "vulnerability_score",
                     "category",
                     "triggers",
@@ -1487,7 +1579,7 @@ else:
                     st.markdown(f"### 📦 ملخص تسليم المساعدات المسجلة ({len(aid_df)} عملية)")
                     st.dataframe(aid_df, use_container_width=True)
 
-    # 1.ب محرك التوزيع الذكي وتوليد كشوفات الصرف (Smart Allocation Engine)
+    # 1.ب محرك التوزيع الذكي وتوليد كشوفات الصرف
     if tab_alloc is not None:
         with tab_alloc:
             st.subheader("🎯 محرك التوزيع الذكي وتوليد كشوفات الصرف حسب الأولوية")
@@ -1518,13 +1610,8 @@ else:
                         gov_opts = ["جميع المحافظات"] + sorted(alloc_base_df["governorate"].dropna().astype(str).unique().tolist())
                         alloc_gov = st.selectbox("المحافظة المستهدفة", gov_opts, key="alloc_gov")
                     with ac4:
-                        min_days_gap = st.number_input(
-                            "الحد الأدنى للأيام منذ آخر مساعدة",
-                            min_value=0,
-                            max_value=365,
-                            value=30,
-                            key="alloc_min_days",
-                        )
+                        appeal_opts = ["جميع أنواع المناشدات"] + sorted(alloc_base_df["appeal_type"].dropna().astype(str).unique().tolist())
+                        alloc_appeal = st.selectbox("نوع المناشدة المطلوب", appeal_opts, key="alloc_appeal")
 
                     ac5, ac6, ac7 = st.columns([2, 2, 2])
                     with ac5:
@@ -1535,11 +1622,12 @@ else:
                     with ac7:
                         min_family_sz = st.number_input("الحد الأدنى لعدد أفراد الأسرة", min_value=1, max_value=20, value=1, key="alloc_min_fam")
 
-                cand_df = alloc_base_df[alloc_base_df["days_since_last_aid"] >= int(min_days_gap)].copy()
-                cand_df = cand_df[cand_df["family_size"] >= int(min_family_sz)]
+                cand_df = alloc_base_df[alloc_base_df["family_size"] >= int(min_family_sz)].copy()
 
                 if alloc_gov != "جميع المحافظات":
                     cand_df = cand_df[cand_df["governorate"] == alloc_gov]
+                if alloc_appeal != "جميع أنواع المناشدات":
+                    cand_df = cand_df[cand_df["appeal_type"] == alloc_appeal]
                 if area_filter_txt:
                     cand_df = cand_df[cand_df["area_camp"].astype(str).str.contains(area_filter_txt, case=False, na=False)]
                 if alloc_cat_mode == "A (حرج جداً) فقط":
@@ -1565,15 +1653,16 @@ else:
 
                     alloc_cols = [
                         "id_number",
-                        "spouse_id_number",
                         "name",
+                        "spouse_id_number",
+                        "spouse_name",
                         "family_size",
                         "governorate",
                         "area_camp",
                         "standardized_phone",
                         "alt_phone",
                         "shelter_type",
-                        "days_since_last_aid",
+                        "appeal_type",
                         "vulnerability_score",
                         "category",
                     ]
@@ -1594,7 +1683,7 @@ else:
                     st.markdown("---")
                     with st.expander("✅ اعتماد وتنفيذ الصرف الجماعي لهذا الكشف في قاعدة البيانات"):
                         st.warning(
-                            f"تنبيه: سيقوم هذا الإجراء بتسجيل استلام **{alloc_aid_type}** لعدد **{len(cand_df)}** أسرة دفعة واحدة، وتصفير عداد الأيام منذ آخر مساعدة لجميع الأسر المدرجة في الكشف أعلاه."
+                            f"تنبيه: سيقوم هذا الإجراء بتسجيل استلام **{alloc_aid_type}** لعدد **{len(cand_df)}** أسرة دفعة واحدة."
                         )
                         with st.form("approve_batch_alloc_form"):
                             b_col1, b_col2 = st.columns(2)
@@ -1621,7 +1710,7 @@ else:
                                 else:
                                     st.error(msg_b)
 
-    # 1.ج تقارير الحوكمة والمانحين (Donor & Governance Analytics)
+    # 1.ج تقارير الحوكمة والمانحين
     if tab_gov is not None:
         with tab_gov:
             st.subheader("📈 تقارير الحوكمة والتحليلات الإحصائية للجهات المانحة")
@@ -1635,15 +1724,13 @@ else:
             else:
                 total_f = len(gov_df)
                 total_ind = int(gov_df["family_size"].sum())
-                gap_45 = len(gov_df[gov_df["days_since_last_aid"] > 45])
                 vul_bw_cnt = int(gov_df["vulnerable_breadwinner"].sum())
                 health_cnt = int(gov_df["critical_health_cases"].sum())
 
-                g1, g2, g3, g4 = st.columns(4)
+                g1, g2, g3 = st.columns(3)
                 g1.metric("الأسر المسجلة المعتمدة", f"{total_f:,}")
                 g2.metric("إجمالي المستفيدين (أفراد)", f"{total_ind:,}")
-                g3.metric("فجوة احتياج حرجة (> 45 يوماً)", f"{gap_45:,} أسرة")
-                g4.metric("أسر ذات معيل هش / حالات مرضية", f"{vul_bw_cnt} / {health_cnt}")
+                g3.metric("أسر ذات معيل هش / حالات مرضية", f"{vul_bw_cnt} / {health_cnt}")
 
                 st.markdown("---")
                 ch1, ch2 = st.columns(2)
@@ -1670,13 +1757,13 @@ else:
                 st.markdown("---")
                 ch3, ch4 = st.columns(2)
                 with ch3:
-                    st.markdown("#### ⛺ توزيع أنواع المأوى")
-                    shelter_summary = (
-                        gov_df.groupby("shelter_type", as_index=False)
+                    st.markdown("#### 📣 توزيع الأسر حسب نوع المناشدة")
+                    appeal_summary = (
+                        gov_df.groupby("appeal_type", as_index=False)
                         .agg(عدد_الأسر=("id_hash", "count"))
                         .sort_values(by="عدد_الأسر", ascending=False)
                     )
-                    st.bar_chart(shelter_summary.set_index("shelter_type")["عدد_الأسر"])
+                    st.bar_chart(appeal_summary.set_index("appeal_type")["عدد_الأسر"])
 
                 with ch4:
                     st.markdown("#### 📦 إحصائيات المساعدات المنفذة حسب النوع")
@@ -1708,18 +1795,24 @@ else:
             [
                 {
                     "id_number": "400000001",
-                    "spouse_id": "400000019",
                     "name": "أحمد محمد علي محمود",
-                    "family_size": 1,
+                    "birth_date": "1988-05-14",
+                    "gender": "ذكر",
+                    "marital_status": "متزوج",
+                    "spouse_id": "400000019",
+                    "spouse_name": "فاطمة خالد سعيد حسن",
+                    "family_size": 5,
                     "governorate": "محافظة خانيونس",
                     "area_camp": "المواصي - مخيم الأمل",
                     "phone": "0599123456",
                     "alt_phone": "0569123456",
+                    "shelter_type": "خيمة",
+                    "appeal_type": "خيمة",
                     "vulnerable_breadwinner": True,
                     "critical_health_cases": False,
-                    "has_fragile_age_groups": True,
-                    "shelter_type": "خيمة",
-                    "days_since_last_aid": 45,
+                    "has_elderly": True,
+                    "has_pregnant_nursing": False,
+                    "has_infants_under_2": True,
                 }
             ]
         )
@@ -1773,11 +1866,36 @@ else:
                             index=guess_col(["name", "اسم", "الاسم", "رب الأسرة"], allow_none=False),
                             key="map_name_col",
                         )
+                        map_birth = st.selectbox(
+                            "عمود تاريخ الميلاد",
+                            cols_with_none,
+                            index=guess_col(["birth", "ميلاد", "تاريخ الميلاد"]),
+                            key="map_birth_col",
+                        )
+                        map_gender = st.selectbox(
+                            "عمود الجنس",
+                            cols_with_none,
+                            index=guess_col(["gender", "جنس", "الجنس", "النوع"]),
+                            key="map_gender_col",
+                        )
+                        map_marital = st.selectbox(
+                            "عمود الحالة الاجتماعية",
+                            cols_with_none,
+                            index=guess_col(["marital", "اجتماعية", "الحالة الاجتماعية"]),
+                            key="map_marital_col",
+                        )
                         map_spouse = st.selectbox(
                             "عمود هوية الزوج/الزوجة",
                             cols_with_none,
-                            index=guess_col(["spouse", "الزوج", "الزوجة"]),
+                            index=guess_col(["spouse_id", "هوية الزوج", "هوية الزوجة"]),
                             key="map_spouse_col",
+                        )
+                    with mc2:
+                        map_spouse_name = st.selectbox(
+                            "عمود اسم الزوجة الرباعي",
+                            cols_with_none,
+                            index=guess_col(["spouse_name", "اسم الزوجة", "الزوجة"]),
+                            key="map_spouse_name_col",
                         )
                         map_fam = st.selectbox(
                             "عمود عدد أفراد الأسرة",
@@ -1785,7 +1903,6 @@ else:
                             index=guess_col(["family_size", "أفراد", "الافراد", "نفرات", "عدد"]),
                             key="map_fam_col",
                         )
-                    with mc2:
                         map_gov = st.selectbox(
                             "عمود المحافظة",
                             cols_with_none,
@@ -1817,6 +1934,12 @@ else:
                             index=guess_col(["shelter", "مأوى", "سكن", "خيمة"]),
                             key="map_shelter_col",
                         )
+                        map_appeal = st.selectbox(
+                            "عمود نوع المناشدة",
+                            cols_with_none,
+                            index=guess_col(["appeal", "مناشدة", "نوع المناشدة", "احتياج"]),
+                            key="map_appeal_col",
+                        )
                         map_vbw = st.selectbox(
                             "عمود المعيل الهش",
                             cols_with_none,
@@ -1829,17 +1952,23 @@ else:
                             index=guess_col(["critical_health", "صحية", "مرض", "إعاقة"]),
                             key="map_health_col",
                         )
-                        map_fragile = st.selectbox(
-                            "عمود الرضع/المسنين/حامل/مرضع",
+                        map_elderly = st.selectbox(
+                            "عمود كبار السن",
                             cols_with_none,
-                            index=guess_col(["fragile", "رضع", "مسنين", "كبار", "حامل", "مرضع"]),
-                            key="map_fragile_col",
+                            index=guess_col(["elderly", "كبار", "مسنين", "مسن"]),
+                            key="map_elderly_col",
                         )
-                        map_days = st.selectbox(
-                            "عمود الأيام منذ آخر مساعدة",
+                        map_preg = st.selectbox(
+                            "عمود حامل أو مرضع",
                             cols_with_none,
-                            index=guess_col(["days_since", "أيام", "مساعدة"]),
-                            key="map_days_col",
+                            index=guess_col(["pregnant", "nursing", "حامل", "مرضع"]),
+                            key="map_preg_col",
+                        )
+                        map_infants = st.selectbox(
+                            "عمود أطفال أقل من سنتين",
+                            cols_with_none,
+                            index=guess_col(["infant", "under_2", "رضع", "سنتين", "أطفال"]),
+                            key="map_infants_col",
                         )
 
                 if st.button("🚀 تشغيل محرك الفحص والتشفير والحفظ", key="run_bulk_btn", use_container_width=True):
@@ -1889,18 +2018,24 @@ else:
 
                         mapped_payload = {
                             "id_number": raw_id,
-                            "spouse_id": raw_spouse,
                             "name": raw_name,
+                            "birth_date": extract_mapped(r_dict, map_birth, None),
+                            "gender": extract_mapped(r_dict, map_gender, "غير محدد"),
+                            "marital_status": extract_mapped(r_dict, map_marital, "متزوج"),
+                            "spouse_id": raw_spouse,
+                            "spouse_name": extract_mapped(r_dict, map_spouse_name, ""),
                             "family_size": extract_mapped(r_dict, map_fam, 1),
                             "governorate": extract_mapped(r_dict, map_gov, "غير محدد"),
                             "area_camp": extract_mapped(r_dict, map_area, ""),
                             "phone": extract_mapped(r_dict, map_phone, ""),
                             "alt_phone": extract_mapped(r_dict, map_alt_phone, ""),
                             "shelter_type": extract_mapped(r_dict, map_shelter, "غير محدد"),
+                            "appeal_type": extract_mapped(r_dict, map_appeal, "أخرى"),
                             "vulnerable_breadwinner": extract_mapped(r_dict, map_vbw, False),
                             "critical_health_cases": extract_mapped(r_dict, map_health, False),
-                            "has_fragile_age_groups": extract_mapped(r_dict, map_fragile, False),
-                            "days_since_last_aid": extract_mapped(r_dict, map_days, 0),
+                            "has_elderly": extract_mapped(r_dict, map_elderly, False),
+                            "has_pregnant_nursing": extract_mapped(r_dict, map_preg, False),
+                            "has_infants_under_2": extract_mapped(r_dict, map_infants, False),
                         }
 
                         enc_rec = build_encrypted_household_record(mapped_payload, entered_by=current_user_tag)
@@ -2008,10 +2143,11 @@ else:
                             else:
                                 st.info(
                                     f"""**📋 بيانات السجل المسجل مسبقاً (للعرض فقط — مقفلة ضد التعديل):**
-- **رقم الهوية:** `*****{rec_data.get('id_last4', '')}` | **الاسم:** {rec_data.get('masked_name', '—')} | **عدد الأفراد:** `{rec_data.get('family_size', 1)}`
-- **المحافظة:** {rec_data.get('governorate', '—')} | **المنطقة/المخيم:** {rec_data.get('area_camp') or 'غير مسجل ⚠️'}
+- **رقم الهوية:** `*****{rec_data.get('id_last4', '')}` | **الاسم:** {rec_data.get('masked_name', '—')} | **الجنس:** {rec_data.get('gender', '—')} | **الحالة الاجتماعية:** {rec_data.get('marital_status', '—')}
+- **تاريخ الميلاد:** `{rec_data.get('birth_date') or 'غير مسجل ⚠️'}` | **اسم الزوجة:** {rec_data.get('masked_spouse_name', '—')}
+- **عدد الأفراد:** `{rec_data.get('family_size', 1)}` | **المحافظة:** {rec_data.get('governorate', '—')} | **المنطقة/المخيم:** {rec_data.get('area_camp') or 'غير مسجل ⚠️'}
 - **الجوال الأساسي:** `{rec_data.get('masked_phone', '—')}` | **الجوال البديل:** `{rec_data.get('masked_alt_phone', '—')}`
-- **المأوى:** {rec_data.get('shelter_type', '—')} | **التصنيف:** {rec_data.get('category', '—')} (درجة الهشاشة: {rec_data.get('vulnerability_score', 0)})
+- **المأوى:** {rec_data.get('shelter_type', '—')} | **نوع المناشدة:** {rec_data.get('appeal_type', '—')} | **التصنيف:** {rec_data.get('category', '—')}
                                     """
                                 )
 
@@ -2022,10 +2158,30 @@ else:
                                     )
                                     if st.button("📥 جلب السجل لاستكمال النواقص فقط (مع قفل البيانات القديمة)", key="load_researcher_enrich_btn"):
                                         st.session_state["hh_form_id"] = cleaned_quick
+                                        st.session_state["hh_form_name"] = rec_data.get("masked_name") or "مسجل مسبقاً 🔒"
+                                        bd_str = rec_data.get("birth_date")
+                                        if bd_str:
+                                            try:
+                                                st.session_state["hh_form_birth_date"] = date.fromisoformat(bd_str)
+                                            except Exception:
+                                                st.session_state["hh_form_birth_date"] = date(1990, 1, 1)
+                                        else:
+                                            st.session_state["hh_form_birth_date"] = date(1990, 1, 1)
+
+                                        gen_v = rec_data.get("gender")
+                                        st.session_state["hh_form_gender"] = gen_v if gen_v in GENDER_OPTIONS else GENDER_OPTIONS[0]
+
+                                        ms_v = rec_data.get("marital_status")
+                                        st.session_state["hh_form_marital_status"] = (
+                                            ms_v if ms_v in MARITAL_STATUS_OPTIONS else MARITAL_STATUS_OPTIONS[0]
+                                        )
+
                                         st.session_state["hh_form_spouse_id"] = (
                                             f"*****{rec_data.get('spouse_id_last4')}" if rec_data.get("has_spouse") else ""
                                         )
-                                        st.session_state["hh_form_name"] = rec_data.get("masked_name") or "مسجل مسبقاً 🔒"
+                                        st.session_state["hh_form_spouse_name"] = (
+                                            rec_data.get("masked_spouse_name") if rec_data.get("has_spouse_name") else ""
+                                        )
                                         st.session_state["hh_form_family_size"] = int(rec_data.get("family_size") or 1)
                                         gov_v = rec_data.get("governorate")
                                         st.session_state["hh_form_gov"] = gov_v if gov_v in GOVERNORATES_LIST else GOVERNORATES_LIST[0]
@@ -2034,27 +2190,36 @@ else:
                                         st.session_state["hh_form_alt_phone"] = rec_data.get("masked_alt_phone") if rec_data.get("has_alt_phone") else ""
                                         sh_v = rec_data.get("shelter_type")
                                         st.session_state["hh_form_shelter"] = sh_v if sh_v in SHELTERS_OPTIONS else SHELTERS_OPTIONS[0]
+                                        ap_v = rec_data.get("appeal_type")
+                                        st.session_state["hh_form_appeal_type"] = ap_v if ap_v in APPEAL_TYPES_OPTIONS else APPEAL_TYPES_OPTIONS[0]
+
                                         st.session_state["hh_form_v_bw"] = parse_bool(rec_data.get("vulnerable_breadwinner", False))
                                         st.session_state["hh_form_c_health"] = parse_bool(rec_data.get("critical_health_cases", False))
-                                        st.session_state["hh_form_f_age"] = parse_bool(rec_data.get("has_fragile_age_groups", False))
-                                        st.session_state["hh_form_days_aid"] = 0
+                                        st.session_state["hh_form_elderly"] = parse_bool(rec_data.get("has_elderly", False))
+                                        st.session_state["hh_form_pregnant_nursing"] = parse_bool(rec_data.get("has_pregnant_nursing", False))
+                                        st.session_state["hh_form_infants_under_2"] = parse_bool(rec_data.get("has_infants_under_2", False))
 
-                                        # قفل جميع الحقول المسجلة مسبقاً ومنع تغييرها
                                         st.session_state["researcher_locked_fields"] = {
                                             "active": True,
                                             "id": True,
-                                            "spouse_id": bool(rec_data.get("has_spouse")),
                                             "name": True,
+                                            "birth_date": bool(rec_data.get("has_birth_date")),
+                                            "gender": bool(rec_data.get("has_gender")),
+                                            "marital_status": bool(rec_data.get("has_marital_status")),
+                                            "spouse_id": bool(rec_data.get("has_spouse")),
+                                            "spouse_name": bool(rec_data.get("has_spouse_name")),
                                             "family_size": True,
                                             "gov": bool(rec_data.get("has_governorate")),
                                             "area": bool(rec_data.get("has_area_camp")),
                                             "phone": bool(rec_data.get("has_phone")),
                                             "alt_phone": bool(rec_data.get("has_alt_phone")),
                                             "shelter": bool(rec_data.get("has_shelter")),
+                                            "appeal_type": bool(rec_data.get("has_appeal_type")),
                                             "v_bw": True,
                                             "c_health": True,
-                                            "f_age": True,
-                                            "days_aid": True,
+                                            "elderly": True,
+                                            "pregnant_nursing": True,
+                                            "infants_under_2": True,
                                         }
                                         st.rerun()
                                 else:
@@ -2076,10 +2241,29 @@ else:
                             if st.button("📥 تحميل البيانات المسجلة للتعديل واستكمال النواقص", key="load_existing_hh_btn"):
                                 st.session_state["researcher_locked_fields"] = {}
                                 st.session_state["hh_form_id"] = cleaned_quick
-                                sp_id = existing_hh.get("display_spouse_id", "")
-                                st.session_state["hh_form_spouse_id"] = sp_id if (sp_id and not sp_id.startswith("*")) else ""
                                 disp_nm = existing_hh.get("display_name", "")
                                 st.session_state["hh_form_name"] = disp_nm if (disp_nm and "*" not in disp_nm) else ""
+
+                                bd_val = existing_hh.get("birth_date")
+                                if bd_val:
+                                    try:
+                                        st.session_state["hh_form_birth_date"] = date.fromisoformat(str(bd_val)[:10])
+                                    except Exception:
+                                        st.session_state["hh_form_birth_date"] = date(1990, 1, 1)
+
+                                g_val = existing_hh.get("gender")
+                                st.session_state["hh_form_gender"] = g_val if g_val in GENDER_OPTIONS else GENDER_OPTIONS[0]
+
+                                m_val = existing_hh.get("marital_status")
+                                st.session_state["hh_form_marital_status"] = (
+                                    m_val if m_val in MARITAL_STATUS_OPTIONS else MARITAL_STATUS_OPTIONS[0]
+                                )
+
+                                sp_id = existing_hh.get("display_spouse_id", "")
+                                st.session_state["hh_form_spouse_id"] = sp_id if (sp_id and not sp_id.startswith("*")) else ""
+                                sp_nm = existing_hh.get("display_spouse_name", "")
+                                st.session_state["hh_form_spouse_name"] = sp_nm if (sp_nm and "*" not in sp_nm and sp_nm != "—") else ""
+
                                 st.session_state["hh_form_family_size"] = int(existing_hh.get("family_size") or 1)
                                 gov_val = existing_hh.get("governorate")
                                 st.session_state["hh_form_gov"] = gov_val if gov_val in GOVERNORATES_LIST else GOVERNORATES_LIST[0]
@@ -2090,10 +2274,14 @@ else:
                                 st.session_state["hh_form_alt_phone"] = alt_ph_val if (alt_ph_val and "*" not in alt_ph_val and "—" not in alt_ph_val) else ""
                                 sh_val = existing_hh.get("shelter_type")
                                 st.session_state["hh_form_shelter"] = sh_val if sh_val in SHELTERS_OPTIONS else SHELTERS_OPTIONS[0]
+                                ap_val = existing_hh.get("appeal_type")
+                                st.session_state["hh_form_appeal_type"] = ap_val if ap_val in APPEAL_TYPES_OPTIONS else APPEAL_TYPES_OPTIONS[0]
+
                                 st.session_state["hh_form_v_bw"] = parse_bool(existing_hh.get("vulnerable_breadwinner", False))
                                 st.session_state["hh_form_c_health"] = parse_bool(existing_hh.get("critical_health_cases", False))
-                                st.session_state["hh_form_f_age"] = parse_bool(existing_hh.get("has_fragile_age_groups", False))
-                                st.session_state["hh_form_days_aid"] = int(min(3650, existing_hh.get("days_since_last_aid") or 0))
+                                st.session_state["hh_form_elderly"] = parse_bool(existing_hh.get("has_elderly", False))
+                                st.session_state["hh_form_pregnant_nursing"] = parse_bool(existing_hh.get("has_pregnant_nursing", False))
+                                st.session_state["hh_form_infants_under_2"] = parse_bool(existing_hh.get("has_infants_under_2", False))
                                 st.rerun()
                         else:
                             st.success("✅ رقم الهوية سليم وجديد تماماً — يمكنك متابعة التعبئة.")
@@ -2113,6 +2301,30 @@ else:
                     key="hh_form_id",
                     disabled=bool(locks.get("id", False)),
                 )
+                name = st.text_input(
+                    "اسم رب الأسرة الرباعي *",
+                    key="hh_form_name",
+                    disabled=bool(locks.get("name", False)),
+                )
+                birth_date_val = st.date_input(
+                    "تاريخ الميلاد *",
+                    min_value=date(1920, 1, 1),
+                    max_value=date.today(),
+                    key="hh_form_birth_date",
+                    disabled=bool(locks.get("birth_date", False)),
+                )
+                gender_val = st.selectbox(
+                    "الجنس *",
+                    GENDER_OPTIONS,
+                    key="hh_form_gender",
+                    disabled=bool(locks.get("gender", False)),
+                )
+                marital_status_val = st.selectbox(
+                    "الحالة الاجتماعية *",
+                    MARITAL_STATUS_OPTIONS,
+                    key="hh_form_marital_status",
+                    disabled=bool(locks.get("marital_status", False)),
+                )
                 spouse_id_num = st.text_input(
                     "رقم هوية الزوج / الزوجة (اختياري - لمنع الازدواجية)",
                     max_chars=9,
@@ -2120,10 +2332,11 @@ else:
                     key="hh_form_spouse_id",
                     disabled=bool(locks.get("spouse_id", False)),
                 )
-                name = st.text_input(
-                    "اسم رب الأسرة الرباعي *",
-                    key="hh_form_name",
-                    disabled=bool(locks.get("name", False)),
+                spouse_name_val = st.text_input(
+                    "اسم الزوجة الرباعي",
+                    placeholder="الاسم الرباعي للزوجة إن وُجد",
+                    key="hh_form_spouse_name",
+                    disabled=bool(locks.get("spouse_name", False)),
                 )
                 family_size = st.number_input(
                     "عدد أفراد الأسرة الفعلي *",
@@ -2132,6 +2345,8 @@ else:
                     key="hh_form_family_size",
                     disabled=bool(locks.get("family_size", False)),
                 )
+
+            with col_b:
                 governorate = st.selectbox(
                     "المحافظة *",
                     GOVERNORATES_LIST,
@@ -2144,8 +2359,6 @@ else:
                     key="hh_form_area",
                     disabled=bool(locks.get("area", False)),
                 )
-
-            with col_b:
                 phone = st.text_input(
                     "رقم الجوال الأساسي للتواصل (مثال: 0599123456)",
                     key="hh_form_phone",
@@ -2163,6 +2376,12 @@ else:
                     key="hh_form_shelter",
                     disabled=bool(locks.get("shelter", False)),
                 )
+                appeal_type = st.selectbox(
+                    "نوع المناشدة *",
+                    APPEAL_TYPES_OPTIONS,
+                    key="hh_form_appeal_type",
+                    disabled=bool(locks.get("appeal_type", False)),
+                )
                 v_bw = st.checkbox(
                     "هل المعيل هش؟ (أرملة / مطلقة / مسن / مصاب)",
                     key="hh_form_v_bw",
@@ -2173,17 +2392,20 @@ else:
                     key="hh_form_c_health",
                     disabled=bool(locks.get("c_health", False)),
                 )
-                f_age = st.checkbox(
-                    "وجود رضع أو كبار سن أو حامل أو مرضع في نفس المسكن",
-                    key="hh_form_f_age",
-                    disabled=bool(locks.get("f_age", False)),
+                h_elderly = st.checkbox(
+                    "وجود كبار سن في الأسرة",
+                    key="hh_form_elderly",
+                    disabled=bool(locks.get("elderly", False)),
                 )
-                days_aid = st.number_input(
-                    "الأيام المنقضية منذ آخر مساعدة",
-                    min_value=0,
-                    max_value=3650,
-                    key="hh_form_days_aid",
-                    disabled=bool(locks.get("days_aid", False)),
+                h_preg = st.checkbox(
+                    "وجود حامل أو مرضع في الأسرة",
+                    key="hh_form_pregnant_nursing",
+                    disabled=bool(locks.get("pregnant_nursing", False)),
+                )
+                h_infants = st.checkbox(
+                    "وجود أطفال أقل من سنتين في الأسرة",
+                    key="hh_form_infants_under_2",
+                    disabled=bool(locks.get("infants_under_2", False)),
                 )
 
             col_sub, col_clr = st.columns([4, 1])
@@ -2200,6 +2422,7 @@ else:
             if submit:
                 cleaned_id = re.sub(r"\D", "", clean_numeric_string(id_num))
                 cleaned_spouse = "" if locks.get("spouse_id") else re.sub(r"\D", "", clean_numeric_string(spouse_id_num))
+                safe_spouse_name = "" if locks.get("spouse_name") else spouse_name_val.strip()
                 safe_phone_val = "" if locks.get("phone") else phone.strip()
                 safe_alt_phone_val = "" if locks.get("alt_phone") else alt_phone.strip()
 
@@ -2221,18 +2444,24 @@ else:
                     record = build_encrypted_household_record(
                         {
                             "id_number": cleaned_id,
-                            "spouse_id": cleaned_spouse,
                             "name": name.strip(),
+                            "birth_date": birth_date_val,
+                            "gender": gender_val,
+                            "marital_status": marital_status_val,
+                            "spouse_id": cleaned_spouse,
+                            "spouse_name": safe_spouse_name,
                             "family_size": int(family_size),
                             "governorate": governorate,
                             "area_camp": area_camp.strip(),
                             "phone": safe_phone_val,
                             "alt_phone": safe_alt_phone_val,
+                            "shelter_type": shelter,
+                            "appeal_type": appeal_type,
                             "vulnerable_breadwinner": v_bw,
                             "critical_health_cases": c_health,
-                            "has_fragile_age_groups": f_age,
-                            "shelter_type": shelter,
-                            "days_since_last_aid": days_aid,
+                            "has_elderly": h_elderly,
+                            "has_pregnant_nursing": h_preg,
+                            "has_infants_under_2": h_infants,
                         },
                         entered_by=current_user_tag,
                     )
@@ -2295,11 +2524,10 @@ else:
                         days_last = found_hh.get("days_since_last_aid", 0)
                         st.markdown(
                             f"""
-- **المستفيد:** {found_hh.get('display_name', '—')} | **عدد الأفراد:** `{found_hh.get('family_size', 1)}`
+- **المستفيد:** {found_hh.get('display_name', '—')} | **الجنس:** {found_hh.get('gender', '—')} | **الحالة:** {found_hh.get('marital_status', '—')} | **عدد الأفراد:** `{found_hh.get('family_size', 1)}`
 - **الموقع:** {found_hh.get('governorate', '—')} — {found_hh.get('area_camp', '—')}
-- **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)})
+- **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)}) | **نوع المناشدة:** {found_hh.get('appeal_type', '—')}
 - **المأوى:** {found_hh.get('shelter_type', '—')} | **الجوال الأساسي:** `{found_hh.get('display_phone', '—')}` | **البديل:** `{found_hh.get('display_alt_phone', '—')}`
-- **الأيام منذ آخر مساعدة:** `{days_last}` يوم
                             """
                         )
 
@@ -2308,7 +2536,7 @@ else:
                                 f"⛔ تنبيه تكرار محتمل: هذه الأسرة استلمت مساعدة قبل {days_last} يوماً فقط (أقل من 30 يوماً)."
                             )
                         else:
-                            st.success(f"✅ الأسرة مؤهلة للصرف (مرّ {days_last} يوماً منذ آخر مساعدة).")
+                            st.success("✅ الأسرة مؤهلة للصرف.")
 
                         with st.form("aid_delivery_form", clear_on_submit=True):
                             aid_type = st.selectbox("نوع المساعدة المسلمة", AID_TYPES_LIST)
