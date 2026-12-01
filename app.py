@@ -215,6 +215,31 @@ def mask_phone_number(value) -> str:
     return text[:3] + ("*" * (len(text) - 5)) + text[-2:]
 
 
+def format_appeal_types_str(value) -> str:
+    """تنسيق قائمة أو نص أنواع المناشدات إلى نص مفصول بفاصلة عربية أو فارغ."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        items = [clean_numeric_string(x) for x in value if clean_numeric_string(x)]
+        return "، ".join(items)
+    if isinstance(value, float) and np.isnan(value):
+        return ""
+    text = clean_numeric_string(value)
+    if not text or text in {"—", "غير محدد", "nan", "None"}:
+        return ""
+    parts = [p.strip() for p in re.split(r"[,،;/|]+", text) if p.strip()]
+    return "، ".join(parts)
+
+
+def parse_appeal_types_list(value) -> list[str]:
+    """تحويل النص المخزن لأنواع المناشدات إلى قائمة خيارات صالحة لعنصر multiselect."""
+    formatted = format_appeal_types_str(value)
+    if not formatted:
+        return []
+    parts = [p.strip() for p in formatted.split("،") if p.strip()]
+    return [p for p in parts if p in APPEAL_TYPES_OPTIONS]
+
+
 def send_telegram_alert(title: str, details: str) -> bool:
     """إرسال تنبيه أمني/تشغيلي فوري للإدارة عبر تيليجرام (بدون إرسال أي بيانات شخصية PII)."""
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
@@ -449,7 +474,7 @@ def build_encrypted_household_record(raw: dict, entered_by: str) -> dict:
     phone_std = standardize_phone(raw.get("phone", ""))
     alt_phone_std = standardize_phone(raw.get("alt_phone", ""))
     shelter_clean = clean_numeric_string(raw.get("shelter_type", "")) or "غير محدد"
-    appeal_clean = clean_numeric_string(raw.get("appeal_type", "")) or "أخرى"
+    appeal_clean = format_appeal_types_str(raw.get("appeal_type", ""))
     gov_clean = clean_numeric_string(raw.get("governorate", "")) or "غير محدد"
     area_clean = clean_numeric_string(raw.get("area_camp", ""))
     family_sz = safe_int(raw.get("family_size", 1), default=1, min_val=1)
@@ -960,13 +985,14 @@ def fetch_households_secure(reveal_pii: bool = False, include_quarantined: bool 
         ("area_camp", ""),
         ("gender", "غير محدد"),
         ("marital_status", "متزوج"),
-        ("appeal_type", "أخرى"),
+        ("appeal_type", ""),
         ("birth_date", "—"),
     ]:
         if col_name not in df.columns:
             df[col_name] = default_val
         df[col_name] = df[col_name].fillna(default_val)
 
+    df["appeal_type"] = df["appeal_type"].apply(lambda x: format_appeal_types_str(x) or "—")
     df["family_size"] = df["family_size"].astype(int)
 
     if can_decrypt:
@@ -1260,7 +1286,7 @@ FORM_DEFAULTS = {
     "hh_form_phone": "",
     "hh_form_alt_phone": "",
     "hh_form_shelter": SHELTERS_OPTIONS[0],
-    "hh_form_appeal_type": APPEAL_TYPES_OPTIONS[0],
+    "hh_form_appeal_type": [],
     "hh_form_v_bw": False,
     "hh_form_c_health": False,
     "hh_form_elderly": False,
@@ -1271,12 +1297,12 @@ FORM_DEFAULTS = {
 
 if st.session_state.get("hh_form_reset_pending", False):
     for k, v in FORM_DEFAULTS.items():
-        st.session_state[k] = v.copy() if isinstance(v, dict) else v
+        st.session_state[k] = v.copy() if isinstance(v, (dict, list)) else v
     st.session_state["hh_form_reset_pending"] = False
 else:
     for k, v in FORM_DEFAULTS.items():
         if k not in st.session_state:
-            st.session_state[k] = v.copy() if isinstance(v, dict) else v
+            st.session_state[k] = v.copy() if isinstance(v, (dict, list)) else v
 
 if "hh_form_feedback" not in st.session_state:
     st.session_state["hh_form_feedback"] = None
@@ -1511,7 +1537,7 @@ else:
                     categories_list = ["الكل"] + sorted(db_df["category"].dropna().astype(str).unique().tolist())
                     selected_cat = st.selectbox("تصفية حسب تصنيف الهشاشة", categories_list, key="dash_cat")
                 with f_col4:
-                    appeals_list = ["الكل"] + sorted(db_df["appeal_type"].dropna().astype(str).unique().tolist())
+                    appeals_list = ["الكل", "بدون مناشدة (فارغ)"] + APPEAL_TYPES_OPTIONS
                     selected_appeal = st.selectbox("تصفية حسب نوع المناشدة", appeals_list, key="dash_appeal")
 
                 filtered_df = db_df.copy()
@@ -1539,8 +1565,12 @@ else:
                     filtered_df = filtered_df[filtered_df["governorate"].astype(str) == selected_gov]
                 if selected_cat != "الكل":
                     filtered_df = filtered_df[filtered_df["category"].astype(str) == selected_cat]
-                if selected_appeal != "الكل":
-                    filtered_df = filtered_df[filtered_df["appeal_type"].astype(str) == selected_appeal]
+                if selected_appeal == "بدون مناشدة (فارغ)":
+                    filtered_df = filtered_df[filtered_df["appeal_type"].astype(str).isin(["", "—"])]
+                elif selected_appeal != "الكل":
+                    filtered_df = filtered_df[
+                        filtered_df["appeal_type"].astype(str).str.contains(re.escape(selected_appeal), na=False)
+                    ]
 
                 view_cols = [
                     "id_number",
@@ -1610,8 +1640,13 @@ else:
                         gov_opts = ["جميع المحافظات"] + sorted(alloc_base_df["governorate"].dropna().astype(str).unique().tolist())
                         alloc_gov = st.selectbox("المحافظة المستهدفة", gov_opts, key="alloc_gov")
                     with ac4:
-                        appeal_opts = ["جميع أنواع المناشدات"] + sorted(alloc_base_df["appeal_type"].dropna().astype(str).unique().tolist())
-                        alloc_appeal = st.selectbox("نوع المناشدة المطلوب", appeal_opts, key="alloc_appeal")
+                        alloc_appeals_selected = st.multiselect(
+                            "نوع المناشدة المطلوب (اتركه فارغاً للكل)",
+                            APPEAL_TYPES_OPTIONS,
+                            default=[],
+                            placeholder="اختر نوعاً أو أكثر...",
+                            key="alloc_appeal",
+                        )
 
                     ac5, ac6, ac7 = st.columns([2, 2, 2])
                     with ac5:
@@ -1626,8 +1661,9 @@ else:
 
                 if alloc_gov != "جميع المحافظات":
                     cand_df = cand_df[cand_df["governorate"] == alloc_gov]
-                if alloc_appeal != "جميع أنواع المناشدات":
-                    cand_df = cand_df[cand_df["appeal_type"] == alloc_appeal]
+                if alloc_appeals_selected:
+                    pattern = "|".join(re.escape(item) for item in alloc_appeals_selected)
+                    cand_df = cand_df[cand_df["appeal_type"].astype(str).str.contains(pattern, na=False)]
                 if area_filter_txt:
                     cand_df = cand_df[cand_df["area_camp"].astype(str).str.contains(area_filter_txt, case=False, na=False)]
                 if alloc_cat_mode == "A (حرج جداً) فقط":
@@ -1757,13 +1793,20 @@ else:
                 st.markdown("---")
                 ch3, ch4 = st.columns(2)
                 with ch3:
-                    st.markdown("#### 📣 توزيع الأسر حسب نوع المناشدة")
-                    appeal_summary = (
-                        gov_df.groupby("appeal_type", as_index=False)
-                        .agg(عدد_الأسر=("id_hash", "count"))
-                        .sort_values(by="عدد_الأسر", ascending=False)
-                    )
-                    st.bar_chart(appeal_summary.set_index("appeal_type")["عدد_الأسر"])
+                    st.markdown("#### 📣 توزيع الاحتياجات حسب نوع المناشدة")
+                    appeal_counts = []
+                    for opt in APPEAL_TYPES_OPTIONS:
+                        cnt = int(gov_df["appeal_type"].astype(str).str.contains(re.escape(opt), na=False).sum())
+                        if cnt > 0:
+                            appeal_counts.append({"نوع_المناشدة": opt, "عدد_الأسر": cnt})
+                    no_appeal_cnt = int(gov_df["appeal_type"].astype(str).isin(["", "—"]).sum())
+                    if no_appeal_cnt > 0:
+                        appeal_counts.append({"نوع_المناشدة": "بدون مناشدة محددة", "عدد_الأسر": no_appeal_cnt})
+
+                    if appeal_counts:
+                        appeal_summary = pd.DataFrame(appeal_counts).sort_values(by="عدد_الأسر", ascending=False)
+                        st.bar_chart(appeal_summary.set_index("نوع_المناشدة")["عدد_الأسر"])
+                        st.dataframe(appeal_summary, use_container_width=True, hide_index=True)
 
                 with ch4:
                     st.markdown("#### 📦 إحصائيات المساعدات المنفذة حسب النوع")
@@ -1807,7 +1850,7 @@ else:
                     "phone": "0599123456",
                     "alt_phone": "0569123456",
                     "shelter_type": "خيمة",
-                    "appeal_type": "خيمة",
+                    "appeal_type": "خيمة، مساعدات نقدية",
                     "vulnerable_breadwinner": True,
                     "critical_health_cases": False,
                     "has_elderly": True,
@@ -1935,7 +1978,7 @@ else:
                             key="map_shelter_col",
                         )
                         map_appeal = st.selectbox(
-                            "عمود نوع المناشدة",
+                            "عمود نوع المناشدة (اختياري)",
                             cols_with_none,
                             index=guess_col(["appeal", "مناشدة", "نوع المناشدة", "احتياج"]),
                             key="map_appeal_col",
@@ -2030,7 +2073,7 @@ else:
                             "phone": extract_mapped(r_dict, map_phone, ""),
                             "alt_phone": extract_mapped(r_dict, map_alt_phone, ""),
                             "shelter_type": extract_mapped(r_dict, map_shelter, "غير محدد"),
-                            "appeal_type": extract_mapped(r_dict, map_appeal, "أخرى"),
+                            "appeal_type": extract_mapped(r_dict, map_appeal, ""),
                             "vulnerable_breadwinner": extract_mapped(r_dict, map_vbw, False),
                             "critical_health_cases": extract_mapped(r_dict, map_health, False),
                             "has_elderly": extract_mapped(r_dict, map_elderly, False),
@@ -2147,7 +2190,7 @@ else:
 - **تاريخ الميلاد:** `{rec_data.get('birth_date') or 'غير مسجل ⚠️'}` | **اسم الزوجة:** {rec_data.get('masked_spouse_name', '—')}
 - **عدد الأفراد:** `{rec_data.get('family_size', 1)}` | **المحافظة:** {rec_data.get('governorate', '—')} | **المنطقة/المخيم:** {rec_data.get('area_camp') or 'غير مسجل ⚠️'}
 - **الجوال الأساسي:** `{rec_data.get('masked_phone', '—')}` | **الجوال البديل:** `{rec_data.get('masked_alt_phone', '—')}`
-- **المأوى:** {rec_data.get('shelter_type', '—')} | **نوع المناشدة:** {rec_data.get('appeal_type', '—')} | **التصنيف:** {rec_data.get('category', '—')}
+- **المأوى:** {rec_data.get('shelter_type', '—')} | **نوع المناشدة:** {rec_data.get('appeal_type') or 'غير محدد'} | **التصنيف:** {rec_data.get('category', '—')}
                                     """
                                 )
 
@@ -2190,8 +2233,7 @@ else:
                                         st.session_state["hh_form_alt_phone"] = rec_data.get("masked_alt_phone") if rec_data.get("has_alt_phone") else ""
                                         sh_v = rec_data.get("shelter_type")
                                         st.session_state["hh_form_shelter"] = sh_v if sh_v in SHELTERS_OPTIONS else SHELTERS_OPTIONS[0]
-                                        ap_v = rec_data.get("appeal_type")
-                                        st.session_state["hh_form_appeal_type"] = ap_v if ap_v in APPEAL_TYPES_OPTIONS else APPEAL_TYPES_OPTIONS[0]
+                                        st.session_state["hh_form_appeal_type"] = parse_appeal_types_list(rec_data.get("appeal_type"))
 
                                         st.session_state["hh_form_v_bw"] = parse_bool(rec_data.get("vulnerable_breadwinner", False))
                                         st.session_state["hh_form_c_health"] = parse_bool(rec_data.get("critical_health_cases", False))
@@ -2274,8 +2316,7 @@ else:
                                 st.session_state["hh_form_alt_phone"] = alt_ph_val if (alt_ph_val and "*" not in alt_ph_val and "—" not in alt_ph_val) else ""
                                 sh_val = existing_hh.get("shelter_type")
                                 st.session_state["hh_form_shelter"] = sh_val if sh_val in SHELTERS_OPTIONS else SHELTERS_OPTIONS[0]
-                                ap_val = existing_hh.get("appeal_type")
-                                st.session_state["hh_form_appeal_type"] = ap_val if ap_val in APPEAL_TYPES_OPTIONS else APPEAL_TYPES_OPTIONS[0]
+                                st.session_state["hh_form_appeal_type"] = parse_appeal_types_list(existing_hh.get("appeal_type"))
 
                                 st.session_state["hh_form_v_bw"] = parse_bool(existing_hh.get("vulnerable_breadwinner", False))
                                 st.session_state["hh_form_c_health"] = parse_bool(existing_hh.get("critical_health_cases", False))
@@ -2376,9 +2417,10 @@ else:
                     key="hh_form_shelter",
                     disabled=bool(locks.get("shelter", False)),
                 )
-                appeal_type = st.selectbox(
-                    "نوع المناشدة *",
+                appeal_type_selected = st.multiselect(
+                    "نوع المناشدة (يمكن اختيار أكثر من خيار أو تركه فارغاً)",
                     APPEAL_TYPES_OPTIONS,
+                    placeholder="اختر نوع المناشدة أو اتركه فارغاً...",
                     key="hh_form_appeal_type",
                     disabled=bool(locks.get("appeal_type", False)),
                 )
@@ -2425,6 +2467,7 @@ else:
                 safe_spouse_name = "" if locks.get("spouse_name") else spouse_name_val.strip()
                 safe_phone_val = "" if locks.get("phone") else phone.strip()
                 safe_alt_phone_val = "" if locks.get("alt_phone") else alt_phone.strip()
+                safe_appeal_val = [] if locks.get("appeal_type") else appeal_type_selected
 
                 if not validate_palestinian_id(cleaned_id):
                     st.error("❌ رقم هوية رب الأسرة غير صالح! يجب إدخال 9 خانات دقيقة ومطابقة لخوارزمية Luhn.")
@@ -2456,7 +2499,7 @@ else:
                             "phone": safe_phone_val,
                             "alt_phone": safe_alt_phone_val,
                             "shelter_type": shelter,
-                            "appeal_type": appeal_type,
+                            "appeal_type": safe_appeal_val,
                             "vulnerable_breadwinner": v_bw,
                             "critical_health_cases": c_health,
                             "has_elderly": h_elderly,
@@ -2522,11 +2565,12 @@ else:
                         )
                     else:
                         days_last = found_hh.get("days_since_last_aid", 0)
+                        appeal_disp = format_appeal_types_str(found_hh.get("appeal_type")) or "—"
                         st.markdown(
                             f"""
 - **المستفيد:** {found_hh.get('display_name', '—')} | **الجنس:** {found_hh.get('gender', '—')} | **الحالة:** {found_hh.get('marital_status', '—')} | **عدد الأفراد:** `{found_hh.get('family_size', 1)}`
 - **الموقع:** {found_hh.get('governorate', '—')} — {found_hh.get('area_camp', '—')}
-- **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)}) | **نوع المناشدة:** {found_hh.get('appeal_type', '—')}
+- **التصنيف الإغاثي:** {found_hh.get('category', '—')} (درجة الهشاشة: {found_hh.get('vulnerability_score', 0)}) | **نوع المناشدة:** {appeal_disp}
 - **المأوى:** {found_hh.get('shelter_type', '—')} | **الجوال الأساسي:** `{found_hh.get('display_phone', '—')}` | **البديل:** `{found_hh.get('display_alt_phone', '—')}`
                             """
                         )
